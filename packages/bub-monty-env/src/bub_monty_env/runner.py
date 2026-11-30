@@ -44,8 +44,8 @@ type Filesystem = Literal["read-write", "read-only", "none"]
 
 SCRIPT_NAME = "run_code.py"
 UNSUPPORTED_HINT = (
-    "run_code runs in Monty, a sandboxed subset of Python: no class inheritance, `match`,"
-    " generators, `async with`, `async for`, `del`, method decorators or third-party packages."
+    "run_code runs in Monty, a sandboxed subset of Python: no generators, `async with`,"
+    " `async for`, `del`, method decorators or third-party packages."
     " Rewrite the code without them; use republic models without `async with`, and"
     " `await model.chat(...)` instead of `model.stream(...)`."
 )

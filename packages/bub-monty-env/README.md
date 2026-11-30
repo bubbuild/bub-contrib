@@ -16,7 +16,7 @@ Chinese documentation: [README.zh-CN.md](./README.zh-CN.md)
 
 ## Python subset
 
-Monty runs a subset of Python. Code that model-written glue usually needs works: functions, closures, comprehensions, f-strings, `try`/`except`, simple classes and `@dataclass`, `async`/`await` with `asyncio.gather`, and much of `json`, `re`, `datetime`, `collections`, `itertools`, `math`, `pathlib`. It rejects class inheritance, `match`, generators (`yield`), `async with`, `async for`, `del`, method decorators (`@property`) and every third-party package. When code fails on unsupported syntax, the error tells the model it runs in Monty so it can rewrite the code. See Monty's [limitations](https://pydantic.dev/docs/monty/limitations/).
+Monty runs a subset of Python. Code that model-written glue usually needs works: functions, closures, comprehensions, f-strings, `try`/`except`, simple classes and `@dataclass`, `async`/`await` with `asyncio.gather`, and much of `json`, `re`, `datetime`, `collections`, `itertools`, `math`, `pathlib`. It rejects generators (`yield`), `async with`, `async for`, `del`, method decorators (`@property`) and every third-party package. When code fails on unsupported syntax, the error tells the model it runs in Monty so it can rewrite the code. See Monty's [limitations](https://pydantic.dev/docs/monty/limitations/).
 
 Use it when code-mode code is glue between tools; keep the default runner when the model needs `pandas`, `numpy` or other packages.
 

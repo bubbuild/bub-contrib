@@ -111,7 +111,7 @@ async def test_code_errors_raise_code_failed_with_output(env) -> None:
 
 async def test_unsupported_syntax_explains_monty(env) -> None:
     with pytest.raises(CodeFailed) as info:
-        await run(env, "class A(B):\n    pass")
+        await run(env, "x = 1\ndel x")
     assert UNSUPPORTED_HINT in info.value.error
 
 

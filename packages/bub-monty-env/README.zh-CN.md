@@ -16,7 +16,7 @@ English documentation: [README.md](./README.md)
 
 ## Python 子集
 
-Monty 只支持 Python 的一个子集。模型写的胶水代码常用的写法都能跑：函数、闭包、推导式、f-string、`try`/`except`、简单类和 `@dataclass`、`async`/`await` 加 `asyncio.gather`，以及 `json`、`re`、`datetime`、`collections`、`itertools`、`math`、`pathlib` 的大部分功能。不支持类继承、`match`、生成器（`yield`）、`async with`、`async for`、`del`、方法装饰器（`@property`）和任何第三方包。代码因语法不支持而失败时，错误信息会告诉模型代码运行在 Monty 里，让它改写。详见 Monty 的 [limitations](https://pydantic.dev/docs/monty/limitations/)。
+Monty 只支持 Python 的一个子集。模型写的胶水代码常用的写法都能跑：函数、闭包、推导式、f-string、`try`/`except`、简单类和 `@dataclass`、`async`/`await` 加 `asyncio.gather`，以及 `json`、`re`、`datetime`、`collections`、`itertools`、`math`、`pathlib` 的大部分功能。不支持生成器（`yield`）、`async with`、`async for`、`del`、方法装饰器（`@property`）和任何第三方包。代码因语法不支持而失败时，错误信息会告诉模型代码运行在 Monty 里，让它改写。详见 Monty 的 [limitations](https://pydantic.dev/docs/monty/limitations/)。
 
 适合 code mode 代码主要是串联工具的场景；如果模型需要 `pandas`、`numpy` 等包，请保留默认实现。
 

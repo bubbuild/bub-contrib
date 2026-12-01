@@ -147,6 +147,7 @@ class ACPSession:
     runtime: dict[str, str] = field(default_factory=dict)
     title: str | None = None
     updated_at: str | None = None
+    prompt_message_ids: dict[str, str] = field(default_factory=dict)
 
     def touch(self) -> None:
         self.updated_at = datetime.now(UTC).isoformat()
@@ -161,7 +162,7 @@ class ACPSession:
         )
 
     def to_json(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "session_id": self.session_id,
             "cwd": str(self.cwd),
             "additional_directories": list(self.additional_directories),
@@ -169,6 +170,9 @@ class ACPSession:
             "title": self.title,
             "updated_at": self.updated_at,
         }
+        if self.prompt_message_ids:
+            payload["prompt_message_ids"] = dict(self.prompt_message_ids)
+        return payload
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> ACPSession | None:
@@ -188,6 +192,9 @@ class ACPSession:
         runtime = data.get("runtime")
         if not isinstance(runtime, Mapping):
             runtime = {}
+        prompt_message_ids = data.get("prompt_message_ids")
+        if not isinstance(prompt_message_ids, Mapping):
+            prompt_message_ids = {}
         return cls(
             session_id=session_id,
             cwd=Path(cwd).expanduser().resolve(),
@@ -201,6 +208,11 @@ class ACPSession:
             },
             title=title if isinstance(title, str) else None,
             updated_at=updated_at if isinstance(updated_at, str) else None,
+            prompt_message_ids={
+                key: value
+                for key, value in prompt_message_ids.items()
+                if isinstance(key, str) and isinstance(value, str)
+            },
         )
 
 

@@ -254,6 +254,7 @@ async def test_prompt_returns_message_id_and_streams_turn(tmp_path: Path) -> Non
         ("call-2", "in_progress"),
         ("call-2", "completed"),
     ]
+    assert "error" not in compactions[1].model_fields_set
 
     usage = next(u for u in updates if isinstance(u, schema.UsageUpdate))
     assert (usage.used, usage.size) == (15, 128_000)
@@ -322,10 +323,20 @@ async def test_resume_replays_history_from_start(tmp_path: Path) -> None:
     framework = Framework(tmp_path)
     async with connected(framework) as (connection, client, _):
         session_id = await new_session(connection, client, tmp_path)
+        # Empty replay still emits replay_complete before state_update.
+        await connection.resume_session(
+            session_id=session_id,
+            cwd=str(tmp_path),
+            replay_from=schema.ReplayFromStartVariant(),
+        )
+        assert isinstance(await client.next(), schema.SessionReplayComplete)
+        assert isinstance(await client.next(), schema.IdleSessionStateUpdate)
+
         framework.tape_entries = [
             TapeEntry.message({"role": "user", "content": "question"}),
             TapeEntry.message({"role": "assistant", "content": "answer"}),
         ]
+        # Omitted replay_from must not emit replay_complete.
         await connection.resume_session(session_id=session_id, cwd=str(tmp_path))
         assert isinstance(await client.next(), schema.IdleSessionStateUpdate)
 
@@ -336,7 +347,18 @@ async def test_resume_replays_history_from_start(tmp_path: Path) -> None:
         )
         user = await client.next()
         assistant = await client.next()
+        assert isinstance(await client.next(), schema.SessionReplayComplete)
         assert isinstance(await client.next(), schema.IdleSessionStateUpdate)
+
+        # Unsupported replay cursors fail with -32602 without sending updates.
+        with pytest.raises(RequestError) as exc_info:
+            await connection.resume_session(
+                session_id=session_id,
+                cwd=str(tmp_path),
+                replay_from=schema.OtherReplayFrom(type="cursor"),
+            )
+        assert exc_info.value.code == -32602
+        assert client.updates.empty()
 
     assert isinstance(user, schema.UserMessageChunk)
     assert user.content.text == "question"
@@ -345,13 +367,71 @@ async def test_resume_replays_history_from_start(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_prompt_idempotency_key_deduplicates_across_restarts(
+    tmp_path: Path,
+) -> None:
+    first_framework = Framework(tmp_path)
+    async with connected(first_framework) as (connection, client, _):
+        session_id = await new_session(connection, client, tmp_path)
+        accepted = await connection.prompt(
+            session_id=session_id,
+            prompt=text_prompt("hi"),
+            idempotency_key="retry-key-1",
+        )
+        await client.until_idle()
+
+        retried = await connection.prompt(
+            session_id=session_id,
+            prompt=text_prompt("hi"),
+            idempotency_key="retry-key-1",
+        )
+        assert retried.message_id == accepted.message_id
+        assert client.updates.empty()
+
+        distinct = await connection.prompt(
+            session_id=session_id,
+            prompt=text_prompt("second"),
+            idempotency_key="retry-key-2",
+        )
+        assert distinct.message_id != accepted.message_id
+        await client.until_idle()
+
+    assert first_framework.prompts == ["hi", "second"]
+
+    # After an agent restart, persisted keys are still recognized.
+    restarted_framework = Framework(tmp_path)
+    async with connected(restarted_framework) as (connection, client, _):
+        retried_after_restart = await connection.prompt(
+            session_id=session_id,
+            prompt=text_prompt("hi"),
+            idempotency_key="retry-key-1",
+        )
+        assert retried_after_restart.message_id == accepted.message_id
+        assert client.updates.empty()
+
+    assert restarted_framework.prompts == []
+
+
+@pytest.mark.asyncio
 async def test_sessions_list_close_and_delete(tmp_path: Path) -> None:
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
     async with connected(Framework(tmp_path)) as (connection, client, _):
         first = await new_session(connection, client, tmp_path)
-        second = await new_session(connection, client, tmp_path)
+        second = await new_session(connection, client, other_dir)
         listed = await connection.list_sessions()
         assert {s.session_id for s in listed.sessions} == {first, second}
-        assert listed.sessions[0].cwd == str(tmp_path.resolve())
+        filtered = await connection.list_sessions(cwd=str(other_dir))
+        assert [s.session_id for s in filtered.sessions] == [second]
+        assert filtered.sessions[0].cwd == str(other_dir.resolve())
+
+        with pytest.raises(RequestError) as cursor_err:
+            await connection.list_sessions(cursor="unknown-cursor")
+        assert cursor_err.value.code == -32602
+
+        with pytest.raises(RequestError) as cwd_err:
+            await connection.list_sessions(cwd="relative/path")
+        assert cwd_err.value.code == -32602
 
         await connection.close_session(session_id=first)
         await connection.delete_session(session_id=second)

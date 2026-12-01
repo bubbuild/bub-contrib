@@ -175,14 +175,19 @@ class ACPV2StreamRouter(ACPStreamRouter):
                 state.next_tool_index += 1
             status, raw_output = _tool_result_outcome(result)
             if tool.name == _CONTEXT_COMPACTION_TOOL:
-                await self._client.session_update(
-                    session_id,
+                compaction = (
                     schema.SessionCompactionUpdate(
                         compaction_id=tool.tool_id,
                         status=status,
-                        error=_stringify(raw_output) if status == "failed" else None,
-                    ),
+                        error=_stringify(raw_output),
+                    )
+                    if status == "failed"
+                    else schema.SessionCompactionUpdate(
+                        compaction_id=tool.tool_id,
+                        status=status,
+                    )
                 )
+                await self._client.session_update(session_id, compaction)
                 continue
             await self._client.session_update(
                 session_id,
@@ -274,10 +279,18 @@ class BubACPV2Agent(ACPAgentBase):
         cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: list[Any] | None = None,
-        replay_from: Any = None,
+        replay_from: schema.ReplayFromStartVariant
+        | schema.OtherReplayFrom
+        | None = None,
         **kwargs: Any,
     ) -> schema.ResumeSessionResponse:
         del kwargs
+        if replay_from is not None and not isinstance(
+            replay_from, schema.ReplayFromStartVariant
+        ):
+            raise RequestError.invalid_params(
+                {"field": "replayFrom", "reason": "Unsupported replay cursor"}
+            )
         async with self._prompt_lock:
             session = self._load_or_adopt_session(
                 session_id=session_id,
@@ -287,20 +300,43 @@ class BubACPV2Agent(ACPAgentBase):
             await self._replace_session_mcp(session, mcp_servers)
             if isinstance(replay_from, schema.ReplayFromStartVariant):
                 await self._attach_session_history(session)
+                await self._require_client().session_update(
+                    session.session_id, schema.SessionReplayComplete()
+                )
             await self._report_session_state(session.session_id)
             return schema.ResumeSessionResponse(
                 config_options=await self._v2_config_options(session)
             )
 
     async def list_sessions(
-        self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
+        self,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        archived: str | None = None,
+        **kwargs: Any,
     ) -> schema.ListSessionsResponse:
-        del cwd, cursor, kwargs
+        del archived, kwargs
+        if cursor is not None:
+            raise RequestError.invalid_params(
+                {"field": "cursor", "reason": "Invalid session list cursor"}
+            )
+        target_cwd: Path | None = None
+        if cwd is not None:
+            cwd_path = Path(cwd)
+            if not cwd_path.is_absolute():
+                raise RequestError.invalid_params(
+                    {"field": "cwd", "reason": "cwd must be an absolute path"}
+                )
+            target_cwd = cwd_path.resolve()
         sessions_on_disk = self._load_sessions()
         self._sessions.clear()
         self._sessions.update(sessions_on_disk)
         sessions = sorted(
-            self._sessions.values(),
+            (
+                item
+                for item in self._sessions.values()
+                if target_cwd is None or item.cwd == target_cwd
+            ),
             key=lambda item: item.updated_at or "",
             reverse=True,
         )
@@ -350,17 +386,29 @@ class BubACPV2Agent(ACPAgentBase):
     async def prompt(
         self,
         session_id: str,
-        prompt: list[Any],
+        prompt: list[schema.ContentBlock],
+        idempotency_key: str | None = None,
         **kwargs: Any,
     ) -> schema.PromptResponse:
         del kwargs
+        if idempotency_key is not None and not (1 <= len(idempotency_key) <= 255):
+            raise RequestError.invalid_params({"field": "idempotencyKey"})
         if self._closed or session_id in self._closing_sessions:
             raise RequestError.invalid_request({"sessionId": session_id})
+        client = self._require_client()
         session = self._sessions.get(session_id) or self._adopt_session(session_id)
+        if (
+            idempotency_key is not None
+            and (existing_id := session.prompt_message_ids.get(idempotency_key))
+            is not None
+        ):
+            return schema.PromptResponse(message_id=existing_id)
         session.touch()
-        self._save_sessions()
         message_id = uuid4().hex
-        await self._require_client().session_update(
+        if idempotency_key is not None:
+            session.prompt_message_ids[idempotency_key] = message_id
+        self._save_sessions()
+        await client.session_update(
             session_id,
             schema.UserMessageUpdate(message_id=message_id, content=prompt),
         )

@@ -13,6 +13,7 @@ from acp.schema import (
     ClientCapabilities,
     DeclineElicitationResponse,
     ElicitationFormSessionMode,
+    OtherElicitationResponse,
 )
 from bub.core.tools import ToolContext
 
@@ -93,6 +94,9 @@ def test_ask_user_exposes_form_schema_with_resolvable_references() -> None:
         AcceptElicitationResponse(),
         DeclineElicitationResponse(),
         CancelElicitationResponse(),
+        OtherElicitationResponse.model_validate(
+            {"action": "x-snooze", "until": "later"}
+        ),
     ],
 )
 async def test_ask_user_routes_form_and_returns_user_action(response) -> None:
@@ -102,7 +106,12 @@ async def test_ask_user_routes_form_and_returns_user_action(response) -> None:
     result = await tool.run(
         message="Choose an approach", requested_schema=SCHEMA, context=context()
     )
-    assert result == response.model_dump(exclude_none=True)
+    expected = (
+        response.model_dump(exclude_none=True)
+        if response.action == "accept"
+        else {"action": response.action}
+    )
+    assert result == expected
     assert json.loads(tool.render(result)) == result
     client.create_elicitation.assert_awaited_once()
     request = client.create_elicitation.call_args.kwargs

@@ -239,7 +239,7 @@ to display the UI; tool-execution permission dialogs are a separate mechanism.
 
 Each connection has its own client capabilities and stream router. ACP prompts are serialized across connections and share session metadata so one connection cannot overwrite another's newly created sessions. In gateway mode, the gateway router remains bound; the ACP channel routes each turn's output to its client. Client-backed tools are scoped to ACP turns, and concurrent non-ACP turns continue using the original tools.
 
-The dependency is pinned to **agent-client-protocol 1.1.0**. HTTP uses `BubACPAgent` directly and supports initialization, new sessions, session loading, resuming, listing, closing and deletion, config options, prompts, tool callbacks, and steering. Session stream registration and history replay are handled natively by the SDK, without a local compatibility adapter. Clients should also use SDK 1.1.0 or an equivalent implementation of load request/response correlation, including sessions with empty history.
+The dependency is pinned to **agent-client-protocol 1.2.0rc1**. HTTP uses `BubACPAgent` directly and supports initialization, new sessions, session loading, resuming, listing, closing and deletion, config options, prompts, tool callbacks, and steering. Session stream registration and history replay are handled natively by the SDK, without a local compatibility adapter. Clients should also use SDK 1.2.0rc1 or an equivalent implementation of load request/response correlation, including sessions with empty history.
 
 After initializing a new connection, load an existing session with `await connection.load_session(cwd="/path/to/workspace", session_id="existing-session-id")`, then continue with `connection.prompt(...)`. Keep the same Bub home and tape store when restarting the server to retain metadata and history.
 
@@ -267,11 +267,11 @@ Initialization, session loading, prompts and tool callbacks work over the socket
 
 ## ACP protocol v2 (experimental)
 
-`bub acp --v2` serves the draft [ACP protocol v2](https://agentclientprotocol.github.io/python-sdk/experimental-v2/)
-through `BubACPV2Agent`, which runs alongside the v1 `BubACPAgent` and shares its session store,
-tapes, model and reasoning-effort options, and session MCP handling. The flag also applies to
-`--transport http` and `--transport websocket`; the gateway channel keeps serving v1. A v2
-endpoint only accepts v2 clients.
+`bub acp --v2` serves the preview [ACP protocol v2](https://agentclientprotocol.github.io/python-sdk/experimental-v2/)
+(`schema-v2.0.0-beta.4`) through `BubACPV2Agent`, which runs alongside the v1 `BubACPAgent` and
+shares its session store, tapes, model and reasoning-effort options, and session MCP handling. The
+flag also applies to `--transport http` and `--transport websocket`; the gateway channel keeps
+serving v1. A v2 endpoint only accepts v2 clients.
 
 ```bash
 bub acp --v2
@@ -281,14 +281,16 @@ bub acp --v2 --transport http --port 28200
 How v2 differs from v1:
 
 - `session/prompt` returns a `messageId` as soon as the message joins the conversation and echoes
-  it as a `user_message` update. The turn reports `state_update` `running`, then `idle` with
-  `stopReason` (`end_turn` or `cancelled`) and the turn's token `usage`. A failed turn sends an
-  error `notice` and `idle` without a stop reason.
+  it as a `user_message` update. Retrying `session/prompt` with the same `idempotencyKey` returns
+  the original `messageId` without duplicating the submission. The turn reports `state_update`
+  `running`, then `idle` with `stopReason` (`end_turn` or `cancelled`) and the turn's token
+  `usage`. A failed turn sends an error `notice` and `idle` without a stop reason.
 - A prompt sent while a turn runs is injected into that turn at the next model step, like the v1
   steering extension. If the turn ends first, the prompt starts the next turn.
 - `session/cancel` stops active turns; each one reports `idle` with `stopReason: "cancelled"`.
 - There is no `session/load`. `session/resume` with `replayFrom: {"type": "start"}` replays tape
-  history as v1 load does. Replayed messages get new message IDs.
+  history as v1 load does and ends the replay with `replay_complete` (even when history is empty);
+  unsupported cursors are rejected. Replayed messages get new message IDs.
 - Agent text, thoughts and replayed user text are message chunks with message IDs; text after a
   tool call starts a new message. Tool calls use `tool_call_update`. `tape.handoff` is reported as a
   `compaction_update` instead of a tool call.

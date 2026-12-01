@@ -1,0 +1,20 @@
+[project]
+name = "bub-acp-client"
+version = "0.1.0"
+description = "ToS-compliant Agent Client Protocol (ACP) model plugin for Bub with built-in agent profiles"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "agent-client-protocol==1.2.0rc1",
+    "bub[app]>=0.6.0",
+    "pydantic",
+    "pydantic-settings>=2.13.1",
+    "typer",
+]
+
+[project.entry-points.bub]
+acp-client = "bub_acp_client.plugin"
+
+[build-system]
+requires = ["uv_build>=0.10.4,<0.11.0"]
+build-backend = "uv_build"

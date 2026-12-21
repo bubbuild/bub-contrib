@@ -265,6 +265,14 @@ def test_cli_without_http_extra(
 
 
 @pytest.mark.asyncio
+async def test_v1_server_negotiates_v1_when_client_offers_v2() -> None:
+    agent = BubACPAgent(FakeFramework())
+    response = await agent.initialize(protocol_version=2)
+
+    assert response.protocol_version == 1
+
+
+@pytest.mark.asyncio
 async def test_initialize_advertises_session_capabilities() -> None:
     agent = BubACPAgent(FakeFramework())
     response = await agent.initialize(protocol_version=1)

@@ -16,6 +16,7 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "bub-acp-client",
     "bub-acp-server",
     "bub-ag-ui",
     "bub-agent-plugins",
@@ -462,6 +463,27 @@ app = [
 ]
 
 [[package]]
+name = "bub-acp-client"
+version = "0.1.0"
+source = { editable = "packages/bub-acp-client" }
+dependencies = [
+    { name = "agent-client-protocol" },
+    { name = "bub", extra = ["app"] },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "typer" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agent-client-protocol", specifier = "==1.2.0rc1" },
+    { name = "bub", extras = ["app"], git = "https://github.com/bubbuild/bub.git?branch=main" },
+    { name = "pydantic" },
+    { name = "pydantic-settings", specifier = ">=2.13.1" },
+    { name = "typer" },
+]
+
+[[package]]
 name = "bub-acp-server"
 version = "0.1.0"
 source = { editable = "packages/bub-acp-server" }
@@ -621,6 +643,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "bub", extra = ["app"] },
+    { name = "bub-acp-client" },
     { name = "bub-acp-server" },
     { name = "bub-ag-ui" },
     { name = "bub-agent-plugins" },
@@ -670,6 +693,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "bub", extras = ["app"], git = "https://github.com/bubbuild/bub.git?branch=main" },
+    { name = "bub-acp-client", editable = "packages/bub-acp-client" },
     { name = "bub-acp-server", editable = "packages/bub-acp-server" },
     { name = "bub-ag-ui", editable = "packages/bub-ag-ui" },
     { name = "bub-agent-plugins", editable = "packages/bub-agent-plugins" },

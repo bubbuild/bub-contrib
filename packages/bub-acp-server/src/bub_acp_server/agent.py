@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 import bub
-from acp import run_agent
+from acp import PROTOCOL_VERSION, run_agent
 from acp.exceptions import RequestError
 from acp.interfaces import Client
 from acp.schema import (
@@ -1109,7 +1109,7 @@ class BubACPAgent(ACPAgentBase):
         client_info: Implementation | None = None,
         **kwargs: Any,
     ) -> InitializeResponse:
-        del kwargs
+        del protocol_version, kwargs
         self.client_tools.set_capabilities(client_capabilities)
         capability_meta: dict[str, object] = {}
         for extension in self.extensions:
@@ -1122,7 +1122,7 @@ class BubACPAgent(ACPAgentBase):
             else []
         )
         return InitializeResponse(
-            protocol_version=protocol_version,
+            protocol_version=PROTOCOL_VERSION,
             agent_info=Implementation(name="bub", title="Bub", version=_bub_version()),
             auth_methods=auth_methods,
             field_meta={"steering": {"supported": True}},

@@ -525,4 +525,143 @@ def test_plugin_provides_only_the_server_list_tool(tmp_path: Path) -> None:
     framework.plugin_manager.register(mcp_plugin, name="mcp")
 
     # Remote tools are bound to agents as servers connect, never provided.
-    assert [tool.name for tool in framework.get_tools()] == ["mcp"]
+    tools = framework.get_tools()
+    assert [tool.name for tool in tools] == ["mcp"]
+    assert tools[0].exposure == "command"
+    assert tools[0].deferred is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_is_hidden_from_model_when_no_servers_configured(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("BUB_HOME", str(tmp_path))
+    framework = BubFramework(config_file=tmp_path / "config.yml")
+    framework.load_builtin_hooks()
+    mcp_plugin = plugin.MCPPlugin(framework)
+    framework.plugin_manager.register(mcp_plugin, name="mcp")
+    agent = framework.plugin_manager.get_plugin("builtin")._get_agent()
+    mcp_plugin._manager.settings.config_path = tmp_path / "mcp.json"
+
+    async with framework.running():
+        state = await framework.build_state({}, "test:empty")
+        tape = agent.tape("test:empty", state=state)
+        model_tool_names = {tool.name for tool in await agent.prepare_tools(tape, None)}
+        assert "mcp" not in model_tool_names
+        assert "tool_describe" not in model_tool_names
+
+        events = await agent.run_stream(
+            session_id="test:empty", prompt=",mcp", state=state
+        )
+        output = [
+            event.data.get("text") async for event in events if event.kind == "final"
+        ]
+        assert output == ["No MCP servers configured."]
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_exposed_for_configured_and_failed_servers_and_restored_on_stop(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("BUB_HOME", str(tmp_path))
+    framework = BubFramework(config_file=tmp_path / "config.yml")
+    framework.load_builtin_hooks()
+    mcp_plugin = plugin.MCPPlugin(framework)
+    framework.plugin_manager.register(mcp_plugin, name="mcp")
+    agent = framework.plugin_manager.get_plugin("builtin")._get_agent()
+    channel = mcp_plugin._manager
+    channel._server_configs = {"broken": {"command": "broken"}}
+
+    async def fake_connect_server(
+        server_name: str, server_config: dict[str, object]
+    ) -> plugin.MCPServerState:
+        del server_name, server_config
+        return plugin.MCPServerState(error="connection refused")
+
+    monkeypatch.setattr(channel, "_connect_server", fake_connect_server)
+
+    await channel.start()
+    try:
+        state = await framework.build_state({}, "test:broken")
+        tape = agent.tape("test:broken", state=state)
+        assert agent.tools["mcp"].exposure == "auto"
+        assert agent.tools["mcp"].deferred is True
+        model_tool_names = {tool.name for tool in await agent.prepare_tools(tape, None)}
+        assert "tool_describe" in model_tool_names
+        assert "mcp" not in model_tool_names
+
+        events = await agent.run_stream(
+            session_id="test:broken", prompt=",mcp", state=state
+        )
+        output = [
+            event.data.get("text") async for event in events if event.kind == "final"
+        ]
+        assert len(output) == 1
+        assert "broken" in output[0]
+        assert "connection refused" in output[0]
+
+        # When deferred_tools is disabled, mcp follows and becomes directly exposed.
+        monkeypatch.setattr(channel.settings, "deferred_tools", False)
+        state = await framework.build_state({}, "test:broken-direct")
+        tape = agent.tape("test:broken-direct", state=state)
+        direct_tool_names = {
+            tool.name for tool in await agent.prepare_tools(tape, None)
+        }
+        assert "mcp" in direct_tool_names
+    finally:
+        await channel.stop()
+
+    assert agent.tools["mcp"].exposure == "command"
+    assert agent.tools["mcp"].deferred is False
+
+
+@pytest.mark.asyncio
+async def test_out_of_order_stop_never_restores_stale_tools_or_leaks_agents(
+    tmp_path: Path,
+) -> None:
+    import gc
+    import weakref
+
+    framework = BubFramework(config_file=tmp_path / "config.yml")
+    framework.load_builtin_hooks()
+    framework.plugin_manager.register(plugin.MCPPlugin(framework), name="mcp")
+    agent = BubAgent(framework)
+
+    first = plugin.MCPManager()
+    second = plugin.MCPManager()
+    first._servers["shared"] = plugin.MCPServerState(
+        tools=[plugin.Tool(name="mcp.shared", handler=lambda: "first")], connected=True
+    )
+    second._servers["shared"] = plugin.MCPServerState(
+        tools=[plugin.Tool(name="mcp.shared", handler=lambda: "second")], connected=True
+    )
+
+    first.bind_agent(agent)
+    second.bind_agent(agent)
+    assert await agent.tools["mcp.shared"].run() == "second"
+
+    # Stopping the first manager before the second must keep second's tools active.
+    await first.stop()
+    assert await agent.tools["mcp.shared"].run() == "second"
+    assert agent.tools["mcp"].exposure == "auto"
+
+    # Stopping the second manager must cleanly restore original command-only mcp and remove shared.
+    await second.stop()
+    assert "mcp.shared" not in agent.tools
+    assert agent.tools["mcp"].exposure == "command"
+    assert agent.tools["mcp"].deferred is False
+
+    # Binding and stopping disposable agents must not retain strong references.
+    holder = plugin.MCPManager()
+    holder._servers["s"] = plugin.MCPServerState(
+        tools=[plugin.Tool(name="mcp.s", handler=lambda: "ok")], connected=True
+    )
+    refs = []
+    for _ in range(4):
+        temp = BubAgent(framework)
+        holder.bind_agent(temp)
+        refs.append(weakref.ref(temp))
+    del temp
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+    await holder.stop()

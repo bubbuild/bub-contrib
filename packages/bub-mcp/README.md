@@ -34,7 +34,9 @@ The file must contain a top-level `mcpServers` mapping:
 
 Discovered MCP tools are registered as Bub deferred tools by default: the model only sees their
 names until it loads their definitions with `tool.describe`, which keeps large MCP tool sets out of
-the prompt. Set `BUB_MCP_DEFERRED_TOOLS=false` to expose them directly instead.
+the prompt. Set `BUB_MCP_DEFERRED_TOOLS=false` to expose them directly instead. The `mcp` server
+list tool stays command-only (`,mcp`) when no MCP servers are configured, and is bound for the
+model (following `BUB_MCP_DEFERRED_TOOLS`) once at least one server is configured.
 
 ## CLI Usage
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,11 +16,9 @@ from acp.schema import (
 from bub.builtin import tools as builtin_tools
 from bub.core.tools import ToolContext, is_content_result, result_content
 from bub.streaming import StreamEvent
-
-from bub_acp_server.agent import ACPStreamRouter
 from bub_acp_server import client_tools as client_tools_module
+from bub_acp_server.agent import ACPStreamRouter
 from bub_acp_server.client_tools import ACPClientToolRuntime, build_client_tools
-
 
 BUILTIN_TOOLS = {tool.name: tool for tool in builtin_tools.TOOLS}
 
@@ -44,10 +43,13 @@ class FakeClient:
 
     async def read_text_file(self, **kwargs: Any) -> ReadTextFileResponse:
         self.read_requests.append(kwargs)
-        return ReadTextFileResponse(content=self.read_content)
+        response = ReadTextFileResponse(content=self.read_content)
+        await asyncio.sleep(0)  # Simulate an in-flight RPC with a snapshot of the file.
+        return response
 
     async def write_text_file(self, **kwargs: Any) -> None:
         self.write_requests.append(kwargs)
+        self.read_content = kwargs["content"]
 
     async def create_terminal(self, **kwargs: Any) -> CreateTerminalResponse:
         self.create_requests.append(kwargs)
@@ -85,11 +87,11 @@ def _runtime(client: FakeClient) -> ACPClientToolRuntime:
     return runtime
 
 
-def _context(tmp_path: Path) -> ToolContext:
+def _context(tmp_path: Path, session_id: str = "session-1") -> ToolContext:
     return ToolContext(
         tape=cast(Any, object()),
         state={
-            "session_id": "acp-server:session-1",
+            "session_id": f"acp-server:{session_id}",
             "_runtime_workspace": str(tmp_path),
         },
     )
@@ -232,6 +234,86 @@ async def test_edit_preserves_missing_trailing_newline(tmp_path: Path) -> None:
             "session_id": "session-1",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_edits_across_sessions(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.read_content = "one two"
+    await asyncio.gather(
+        _runtime(client).edit_file(
+            "notes.txt", "one", "ONE", 0, _context(tmp_path, "a")
+        ),
+        _runtime(client).edit_file(
+            "notes.txt", "two", "TWO", 0, _context(tmp_path, "b")
+        ),
+    )
+    assert client.read_content == "ONE TWO"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_edits_through_path_aliases(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.read_content = "one two three"
+    runtime = _runtime(client)
+    context = _context(tmp_path)
+    await asyncio.gather(
+        runtime.edit_file("notes.txt", "one", "ONE", 0, context),
+        runtime.edit_file("sub/../notes.txt", "two", "TWO", 0, context),
+        runtime.edit_file(str(tmp_path / "notes.txt"), "three", "THREE", 0, context),
+    )
+    assert client.read_content == "ONE TWO THREE"
+
+
+@pytest.mark.asyncio
+async def test_competing_edits_only_replace_once(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.read_content = "old"
+    runtime = _runtime(client)
+    context = _context(tmp_path)
+    results = await asyncio.gather(
+        runtime.edit_file("notes.txt", "old", "one", 0, context),
+        runtime.edit_file("notes.txt", "old", "two", 0, context),
+        return_exceptions=True,
+    )
+    assert results.count(f"edited: {tmp_path / 'notes.txt'}") == 1
+    (error,) = [result for result in results if isinstance(result, ValueError)]
+    assert "not found" in str(error)
+    assert client.read_content in {"one", "two"}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_write_is_not_overwritten_by_stale_edit(
+    tmp_path: Path,
+) -> None:
+    client = FakeClient()
+    client.read_content = "old"
+    context = _context(tmp_path)
+    await asyncio.gather(
+        _runtime(client).edit_file("notes.txt", "old", "edited", 0, context),
+        _runtime(client).write_file("notes.txt", "overwritten", context),
+    )
+    assert client.read_content == "overwritten"
+
+
+@pytest.mark.asyncio
+async def test_edit_preserves_crlf(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.read_content = "old\r\nold\r\n"
+    await _runtime(client).edit_file("notes.txt", "old", "new", 1, _context(tmp_path))
+    assert client.read_content == "old\r\nnew\r\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("old", "start"), [("", 0), ("old", -1)])
+async def test_edit_rejects_invalid_input(tmp_path: Path, old: str, start: int) -> None:
+    client = FakeClient()
+    client.read_content = "old"
+    with pytest.raises(ValueError):
+        await _runtime(client).edit_file(
+            "notes.txt", old, "new", start, _context(tmp_path)
+        )
+    assert not client.write_requests
 
 
 @pytest.mark.asyncio
@@ -472,7 +554,6 @@ async def test_real_agents_keep_acp_tools_connection_local(
     from acp.schema import TextContentBlock
     from bub.builtin.agent import BubAgent
     from bub.framework import BubFramework
-
     from bub_acp_server.agent import BubACPAgent
     from bub_acp_server.plugin import ACPServerPlugin
 

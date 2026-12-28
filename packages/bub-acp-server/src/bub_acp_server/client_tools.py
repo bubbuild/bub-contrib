@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast, final
+from weakref import WeakValueDictionary
 
+import republic
 from acp.interfaces import Client
 from acp.schema import (
     ClientCapabilities,
@@ -15,9 +18,8 @@ from acp.schema import (
     TerminalOutputResponse,
     WaitForTerminalExitResponse,
 )
-import republic
-from pydantic import BaseModel, TypeAdapter
 from bub.core.tools import Tool, ToolContext, content_result
+from pydantic import BaseModel, TypeAdapter
 
 type TerminalObserver = Callable[[str, str, str], Awaitable[None]]
 
@@ -29,6 +31,17 @@ IMAGE_MEDIA_TYPES = {
     ".gif": "image/gif",
 }
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+_file_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _file_lock(path: Path) -> asyncio.Lock:
+    key = os.path.normcase(os.path.realpath(path))
+    lock = _file_locks.get(key)
+    if lock is None:
+        lock = _file_locks[key] = asyncio.Lock()
+    return lock
 
 
 class AskUserInput(BaseModel):
@@ -69,11 +82,17 @@ class ACPClientToolRuntime:
         limit: int | None,
         context: ToolContext,
     ) -> str:
+        return await self._read_text_file(
+            _resolve_path(context, path), offset, limit, context
+        )
+
+    async def _read_text_file(
+        self, resolved_path: Path, offset: int, limit: int | None, context: ToolContext
+    ) -> str:
         client = self._require_client()
         fs_capabilities = self._capabilities.fs
         if fs_capabilities is None or not fs_capabilities.read_text_file:
             raise RuntimeError("ACP client does not support fs/read_text_file")
-        resolved_path = _resolve_path(context, path)
         response = await client.read_text_file(
             path=str(resolved_path),
             session_id=_session_id(context),
@@ -105,17 +124,23 @@ class ACPClientToolRuntime:
         content: str,
         context: ToolContext,
     ) -> str:
+        resolved_path = _resolve_path(context, path)
+        async with _file_lock(resolved_path):
+            await self._write_text_file(resolved_path, content, context)
+        return f"wrote: {resolved_path}"
+
+    async def _write_text_file(
+        self, resolved_path: Path, content: str, context: ToolContext
+    ) -> None:
         client = self._require_client()
         fs_capabilities = self._capabilities.fs
         if fs_capabilities is None or not fs_capabilities.write_text_file:
             raise RuntimeError("ACP client does not support fs/write_text_file")
-        resolved_path = _resolve_path(context, path)
         await client.write_text_file(
             content=content,
             path=str(resolved_path),
             session_id=_session_id(context),
         )
-        return f"wrote: {resolved_path}"
 
     async def edit_file(
         self,
@@ -125,20 +150,22 @@ class ACPClientToolRuntime:
         start: int,
         context: ToolContext,
     ) -> str:
+        if not old:
+            raise ValueError("old must not be empty")
+        if start < 0:
+            raise ValueError("start must be non-negative")
         resolved_path = _resolve_path(context, path)
-        text = await self.read_file(path, 0, None, context)
-        trailing_newline = text.endswith("\n")
-        lines = text.splitlines()
-        previous = "\n".join(lines[:start])
-        to_replace = "\n".join(lines[start:])
-        if old not in to_replace:
-            raise ValueError(f"{old!r} not found in {resolved_path} from line {start}")
-        replaced = to_replace.replace(old, new)
-        if previous:
-            replaced = previous + "\n" + replaced
-        if trailing_newline:
-            replaced += "\n"
-        await self.write_file(path, replaced, context)
+        async with _file_lock(resolved_path):
+            text = await self._read_text_file(resolved_path, 0, None, context)
+            lines = text.splitlines(keepends=True)
+            prefix, to_replace = "".join(lines[:start]), "".join(lines[start:])
+            if old not in to_replace:
+                raise ValueError(
+                    f"{old!r} not found in {resolved_path} from line {start}"
+                )
+            await self._write_text_file(
+                resolved_path, prefix + to_replace.replace(old, new), context
+            )
         return f"edited: {resolved_path}"
 
     async def bash(

@@ -10,7 +10,8 @@ from typing import Any, cast
 import pytest
 import typer
 from acp.exceptions import RequestError
-from acp.schema import Implementation, TextContentBlock
+from acp.schema import ClientCapabilities, Implementation, TextContentBlock
+from bub.core.events import LLMCallRequest, LLMCallStarted
 from bub.errors import BubError, ErrorKind
 from bub.model_selection import ModelChoice, ModelOptions
 from bub.streaming import AsyncStreamEvents, StreamEvent, StreamState
@@ -299,7 +300,7 @@ async def test_initialize_advertises_session_capabilities() -> None:
 
 @pytest.mark.asyncio
 async def test_initialize_gates_terminal_auth_on_client_capability() -> None:
-    from acp.schema import AuthCapabilities, ClientCapabilities
+    from acp.schema import AuthCapabilities
 
     agent = BubACPAgent(FakeFramework())
 
@@ -333,7 +334,7 @@ async def test_initialize_gates_terminal_auth_on_client_capability() -> None:
 def test_advertised_terminal_auth_args_resolve_in_both_launch_modes() -> None:
     import click
     import click.testing
-    from acp.schema import AuthCapabilities, ClientCapabilities
+    from acp.schema import AuthCapabilities
     from bub.framework import BubFramework
     from bub_acp_server import cli
 
@@ -1395,17 +1396,42 @@ async def test_stream_router_reports_usage_before_turn_finishes() -> None:
 
 
 class UsageFramework(FakeFramework):
-    def __init__(self, usages: list[dict[str, object]]) -> None:
+    def __init__(
+        self,
+        usages: list[dict[str, object]],
+        *,
+        models: list[str] | None = None,
+    ) -> None:
         super().__init__()
         self.usages = usages
+        self.models = models
 
     async def process_inbound(
-        self, inbound: object, stream_output: bool = False
+        self, inbound: Any, stream_output: bool = False
     ) -> TurnResult:
         self.messages.append(inbound)
+        runtime_agent = getattr(inbound, "_runtime_agent", None)
 
         async def stream():
-            for usage in self.usages:
+            for index, usage in enumerate(self.usages):
+                if (
+                    self.models
+                    and index < len(self.models)
+                    and runtime_agent is not None
+                ):
+                    await runtime_agent.events.emit(
+                        LLMCallStarted(
+                            state={},
+                            tape=None,
+                            request=LLMCallRequest(
+                                run_id=f"run-{index}",
+                                model=self.models[index],
+                                messages=[],
+                                tool_names=(),
+                                max_tokens=1024,
+                            ),
+                        )
+                    )
                 yield StreamEvent("text", {"delta": "chunk"})
                 yield StreamEvent("usage", {"usage": usage, "elapsed_seconds": 0.1})
 
@@ -1419,7 +1445,7 @@ class UsageFramework(FakeFramework):
 
 
 @pytest.mark.asyncio
-async def test_prompt_response_reports_turn_usage() -> None:
+async def test_prompt_reports_token_usage_per_call() -> None:
     framework = UsageFramework(
         [
             {
@@ -1432,42 +1458,132 @@ async def test_prompt_response_reports_turn_usage() -> None:
             {
                 "input_tokens": 150,
                 "output_tokens": 20,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 30,
+                "cached_tokens": 0,
+                "cache_write_tokens": 30,
+                "reasoning_tokens": 2,
             },
+            {"total_tokens": 170},
         ]
     )
     agent = BubACPAgent(framework)
-    agent.on_connect(FakeClient())
+    client = FakeClient()
+    agent.on_connect(client)
+    await agent.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(session={"tokenUsage": {}}),
+    )
     session = await agent.new_session(cwd=str(Path.cwd()))
 
     response = await agent.prompt(
         [TextContentBlock(type="text", text="hello")], session_id=session.session_id
     )
 
-    assert response.usage is not None
-    assert response.usage.model_dump(by_alias=True, exclude_none=True) == {
-        "inputTokens": 250,
-        "outputTokens": 30,
-        "totalTokens": 280,
-        "thoughtTokens": 4,
-        "cachedReadTokens": 60,
-        "cachedWriteTokens": 30,
+    assert response.model_dump(by_alias=True, exclude_none=True) == {
+        "stopReason": "end_turn"
     }
+    assert [
+        update.usage.model_dump(by_alias=True, exclude_none=True)
+        for _, update in client.updates
+        if update.session_update == "token_usage"
+    ] == [
+        {
+            "inputTokens": 100,
+            "outputTokens": 10,
+            "totalTokens": 110,
+            "thoughtTokens": 4,
+            "cachedReadTokens": 60,
+        },
+        {
+            "inputTokens": 150,
+            "outputTokens": 20,
+            "totalTokens": 170,
+            "thoughtTokens": 2,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 30,
+        },
+        {"totalTokens": 170},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_prompt_response_omits_usage_without_usage_events() -> None:
-    framework = UsageFramework([{"elapsed": 1}])
-    agent = BubACPAgent(framework)
-    agent.on_connect(FakeClient())
+@pytest.mark.parametrize(
+    ("capabilities", "usage"),
+    [
+        (ClientCapabilities(), {"total_tokens": 10}),
+        (ClientCapabilities(session={}), {"total_tokens": 10}),
+        (ClientCapabilities(session={"tokenUsage": {}}), {"elapsed": 1}),
+    ],
+)
+async def test_token_usage_requires_opt_in_and_counts(capabilities, usage) -> None:
+    agent = BubACPAgent(UsageFramework([usage]))
+    client = FakeClient()
+    agent.on_connect(client)
+    await agent.initialize(protocol_version=1, client_capabilities=capabilities)
     session = await agent.new_session(cwd=str(Path.cwd()))
 
-    response = await agent.prompt(
+    await agent.prompt(
         [TextContentBlock(type="text", text="hello")], session_id=session.session_id
     )
 
-    assert response.usage is None
+    kinds = [update.session_update for _, update in client.updates]
+    assert "usage_update" in kinds
+    assert "token_usage" not in kinds
+
+
+@pytest.mark.asyncio
+async def test_token_usage_reports_call_model_and_survives_reconnect() -> None:
+    framework = UsageFramework(
+        [{"input_tokens": 10, "output_tokens": 5}, {"input_tokens": 20, "output_tokens": 3}],
+        models=["openai:gpt-5", "anthropic:claude-sonnet-4"],
+    )
+    agent = BubACPAgent(framework)
+    await agent.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(session={"tokenUsage": {}}),
+    )
+    client = FakeClient()
+    # Connecting after initialize must preserve negotiated token_usage opt-in.
+    agent.on_connect(client)
+    session = await agent.new_session(cwd=str(Path.cwd()))
+
+    await agent.prompt(
+        [TextContentBlock(type="text", text="hello")], session_id=session.session_id
+    )
+
+    token_updates = [
+        update
+        for _, update in client.updates
+        if update.session_update == "token_usage"
+    ]
+    assert [update.model for update in token_updates] == [
+        "openai:gpt-5",
+        "anthropic:claude-sonnet-4",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_token_usage_falls_back_to_session_runtime_model() -> None:
+    framework = UsageFramework([{"total_tokens": 12}])
+    agent = BubACPAgent(framework)
+    client = FakeClient()
+    agent.on_connect(client)
+    await agent.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(session={"tokenUsage": {}}),
+    )
+    session = await agent.new_session(cwd=str(Path.cwd()))
+    agent._sessions[session.session_id].runtime["model"] = "openrouter:qwen/qwen3-coder"
+
+    await agent.prompt(
+        [TextContentBlock(type="text", text="hello")], session_id=session.session_id
+    )
+
+    token_updates = [
+        update
+        for _, update in client.updates
+        if update.session_update == "token_usage"
+    ]
+    assert [update.model for update in token_updates] == ["openrouter:qwen/qwen3-coder"]
 
 
 @pytest.mark.asyncio

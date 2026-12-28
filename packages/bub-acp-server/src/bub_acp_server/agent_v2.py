@@ -63,6 +63,8 @@ class ACPV2StreamRouter(ACPStreamRouter):
     a change of kind or a tool call starts a new message.
     """
 
+    token_usage_enabled = True
+
     def __init__(self, client: Any, *, context_window_size: int = 128_000) -> None:
         super().__init__(client, context_window_size=context_window_size)
         self._messages: dict[str, tuple[str, str]] = {}
@@ -111,6 +113,13 @@ class ACPV2StreamRouter(ACPStreamRouter):
         self, session_id: str, command: str, terminal_id: str
     ) -> None:
         del session_id, command, terminal_id  # V2 has no client terminals.
+
+    def _token_usage_update(
+        self, counts: dict[str, int], *, model: str | None = None
+    ) -> object:
+        return schema.TokenUsageUpdate(
+            usage=schema.Usage.model_validate(counts), model=model
+        )
 
     def _usage_update(self, *, size: int, used: int) -> object:
         return schema.UsageUpdate(size=size, used=used)
@@ -465,7 +474,7 @@ class BubACPV2Agent(ACPAgentBase):
             await self._require_client().session_update(
                 session.session_id, schema.RunningSessionStateUpdate()
             )
-            stream_state = await self._run_turn(prompt, session, run)
+            await self._run_turn(prompt, session, run)
         except asyncio.CancelledError:
             task = asyncio.current_task()
             # Only session/cancel ends with a state update; close and shutdown cancel.
@@ -485,13 +494,7 @@ class BubACPV2Agent(ACPAgentBase):
             if task is not None and task.cancelling():
                 task.uncancel()
             stop_reason = "cancelled"
-        turn_usage = stream_state.prompt_usage() if stream_state else None
-        if turn_usage is None:
-            return schema.IdleSessionStateUpdate(stop_reason=stop_reason)
-        return schema.IdleSessionStateUpdate(
-            stop_reason=stop_reason,
-            usage=schema.Usage.model_validate(turn_usage.model_dump(exclude_none=True)),
-        )
+        return schema.IdleSessionStateUpdate(stop_reason=stop_reason)
 
     async def _report_session_state(self, session_id: str) -> None:
         run = self._current_prompt_run(session_id)

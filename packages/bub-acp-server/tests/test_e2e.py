@@ -160,6 +160,7 @@ async def test_acp_prompt_executes_bub_tools_through_client(
                     fs={"readTextFile": True, "writeTextFile": True},
                     terminal=True,
                     elicitation={"form": {}} if elicitation_action else None,
+                    session={"tokenUsage": {}},
                 ),
             )
             session = await connection.new_session(cwd=str(workspace))
@@ -218,6 +219,12 @@ async def test_acp_prompt_executes_bub_tools_through_client(
     )
     assert usage_update.used == 34
     assert usage_update.size == 128_000
+    # The final stream snapshot is not another completed call.
+    assert [
+        update.usage.total_tokens
+        for _, update in client.session_updates
+        if update.session_update == "token_usage"
+    ] == [34]
 
 
 @pytest.mark.asyncio

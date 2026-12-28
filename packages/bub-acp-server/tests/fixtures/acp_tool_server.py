@@ -105,13 +105,16 @@ class E2EFramework:
             sort_keys=True,
         )
 
+        usage = {"prompt_tokens": 21, "completion_tokens": 13}
+
         async def stream():
             yield StreamEvent("text", {"delta": model_output})
+            yield StreamEvent("usage", {"usage": usage})
             yield StreamEvent("final", {"text": model_output, "ok": True})
 
         events = AsyncStreamEvents(
             stream(),
-            state=StreamState(usage={"prompt_tokens": 21, "completion_tokens": 13}),
+            state=StreamState(usage=usage),
         )
         async for _ in self._channel_router.wrap_stream(inbound, events):
             pass

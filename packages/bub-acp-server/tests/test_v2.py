@@ -18,6 +18,7 @@ from acp.experimental.v2 import schema
 from acp.http.client import create_http_stream
 from acp.ws.client import create_websocket_stream
 from bub import configure
+from bub.core.events import LLMCallRequest, LLMCallStarted
 from bub.core.tape import TapeEntry
 from bub.model_selection import ModelChoice, ModelOptions
 from bub.streaming import StreamEvent
@@ -95,6 +96,21 @@ class Framework:
         self.prompts.append(inbound.content)
 
         async def stream():
+            runtime_agent = getattr(inbound, "_runtime_agent", None)
+            if runtime_agent is not None:
+                await runtime_agent.events.emit(
+                    LLMCallStarted(
+                        state={},
+                        tape=None,
+                        request=LLMCallRequest(
+                            run_id="run-v2",
+                            model="openrouter:demo-model",
+                            messages=[],
+                            tool_names=(),
+                            max_tokens=1024,
+                        ),
+                    )
+                )
             yield StreamEvent("text", {"delta": "hello"})
             yield StreamEvent("reasoning", {"delta": "thinking"})
             yield StreamEvent(
@@ -260,7 +276,14 @@ async def test_prompt_returns_message_id_and_streams_turn(tmp_path: Path) -> Non
     assert (usage.used, usage.size) == (15, 128_000)
     idle = updates[-1]
     assert idle.stop_reason == "end_turn"
-    assert (idle.usage.input_tokens, idle.usage.output_tokens) == (10, 5)
+    assert "usage" not in idle.model_dump(by_alias=True)
+    (token_update,) = [u for u in updates if isinstance(u, schema.TokenUsageUpdate)]
+    assert (
+        token_update.usage.input_tokens,
+        token_update.usage.output_tokens,
+        token_update.usage.total_tokens,
+    ) == (10, 5, 15)
+    assert token_update.model == "openrouter:demo-model"
 
 
 @pytest.mark.asyncio

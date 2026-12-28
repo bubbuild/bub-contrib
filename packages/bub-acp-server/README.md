@@ -62,7 +62,7 @@ While the command runs, tool updates attach the client terminal. On completion, 
 
 The agent sends an ACP `usage_update` whenever the streamed usage snapshot changes, with a final end-of-stream check as a fallback. Missing token usage is reported as `0`. If the model provider does not report its context-window size, set `BUB_ACP_SERVER_CONTEXT_WINDOW_SIZE`; the default is `128000` tokens.
 
-The `PromptResponse` returned at the end of each turn carries an ACP `usage` summed over every model call in that turn: `inputTokens`, `outputTokens`, and `totalTokens`, plus `thoughtTokens`, `cachedReadTokens`, and `cachedWriteTokens` when the provider reports them. A turn without any reported usage leaves `usage` unset.
+For [token accounting](https://agentclientprotocol.com/rfds/token-usage), v1 clients must advertise `clientCapabilities.session.tokenUsage: {}` at initialization. V2 needs no opt-in. Each completed model call with reported counts sends a `token_usage` session update. Sum `update.usage.totalTokens` for the turn; input, output, reasoning and cache breakdowns are optional. Do not sum `usage_update` snapshots. Neither the v1 `PromptResponse` nor the v2 idle update carries `usage` anymore.
 
 ACP clients can select both the model and reasoning effort for each session. Reasoning effort defaults to `auto`; the selected value is persisted with the ACP session and passed into Bub's turn state for subsequent model calls.
 
@@ -239,7 +239,7 @@ to display the UI; tool-execution permission dialogs are a separate mechanism.
 
 Each connection has its own client capabilities and stream router. ACP prompts are serialized across connections and share session metadata so one connection cannot overwrite another's newly created sessions. In gateway mode, the gateway router remains bound; the ACP channel routes each turn's output to its client. Client-backed tools are scoped to ACP turns, and concurrent non-ACP turns continue using the original tools.
 
-The dependency is pinned to **agent-client-protocol 1.2.0rc1**. HTTP uses `BubACPAgent` directly and supports initialization, new sessions, session loading, resuming, listing, closing and deletion, config options, prompts, tool callbacks, and steering. Session stream registration and history replay are handled natively by the SDK, without a local compatibility adapter. Clients should also use SDK 1.2.0rc1 or an equivalent implementation of load request/response correlation, including sessions with empty history.
+The dependency is pinned to **agent-client-protocol 1.2.0**. HTTP uses `BubACPAgent` directly and supports initialization, new sessions, session loading, resuming, listing, closing and deletion, config options, prompts, tool callbacks, and steering. Session stream registration and history replay are handled natively by the SDK, without a local compatibility adapter. Use SDK 1.2.0 or a compatible client. HTTP POSTs for methods requiring `sessionId` (including `session/load`, `session/resume` and `session/delete`) must include a matching `Acp-Session-Id` header. Older clients such as 1.2.0rc1 can receive HTTP 400 on these requests.
 
 After initializing a new connection, load an existing session with `await connection.load_session(cwd="/path/to/workspace", session_id="existing-session-id")`, then continue with `connection.prompt(...)`. Keep the same Bub home and tape store when restarting the server to retain metadata and history.
 
@@ -268,7 +268,7 @@ Initialization, session loading, prompts and tool callbacks work over the socket
 ## ACP protocol v2 (experimental)
 
 `bub acp --v2` serves the preview [ACP protocol v2](https://agentclientprotocol.github.io/python-sdk/experimental-v2/)
-(`schema-v2.0.0-beta.4`) through `BubACPV2Agent`, which runs alongside the v1 `BubACPAgent` and
+(`schema-v2.0.0-beta.9`) through `BubACPV2Agent`, which runs alongside the v1 `BubACPAgent` and
 shares its session store, tapes, model and reasoning-effort options, and session MCP handling. The
 flag also applies to `--transport http` and `--transport websocket`; the gateway channel keeps
 serving v1. A v2 endpoint only accepts v2 clients.
@@ -283,8 +283,8 @@ How v2 differs from v1:
 - `session/prompt` returns a `messageId` as soon as the message joins the conversation and echoes
   it as a `user_message` update. Retrying `session/prompt` with the same `idempotencyKey` returns
   the original `messageId` without duplicating the submission. The turn reports `state_update`
-  `running`, then `idle` with `stopReason` (`end_turn` or `cancelled`) and the turn's token
-  `usage`. A failed turn sends an error `notice` and `idle` without a stop reason.
+  `running`, then `idle` with `stopReason` (`end_turn` or `cancelled`). Any `token_usage`
+  updates arrive before `idle`. A failed turn sends an error `notice` and `idle` without a stop reason.
 - A prompt sent while a turn runs is injected into that turn at the next model step, like the v1
   steering extension. If the turn ends first, the prompt starts the next turn.
 - `session/cancel` stops active turns; each one reports `idle` with `stopReason: "cancelled"`.

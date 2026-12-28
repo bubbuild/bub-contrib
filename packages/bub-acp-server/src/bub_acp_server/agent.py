@@ -49,6 +49,7 @@ from acp.schema import (
     SessionInfo,
     SessionListCapabilities,
     SessionResumeCapabilities,
+    SessionUpdateTokenUsage,
     SetSessionConfigOptionResponse,
     TerminalAuthMethod,
     TerminalToolCallContent,
@@ -61,6 +62,7 @@ from acp.schema import (
     UserMessageChunk,
 )
 from bub.channels.message import ChannelMessage, MediaItem, MediaType
+from bub.core.events import LLMCallStarted
 from bub.core.sidecars import sidecar_tape_name
 from bub.core.tape import (
     AsyncTapeStoreAdapter,
@@ -230,53 +232,51 @@ class ACPStreamState:
     next_tool_index: int = 0
     sent_text: bool = False
     reported_usage: tuple[int, int] | None = None
-    turn_usage: dict[str, int] = field(default_factory=dict)
-
-    def add_usage(self, usage: object) -> None:
-        if not isinstance(usage, Mapping):
-            return
-        for key, value in _usage_token_counts(usage).items():
-            self.turn_usage[key] = self.turn_usage.get(key, 0) + value
-
-    def prompt_usage(self) -> Usage | None:
-        counts = self.turn_usage
-        if "input_tokens" not in counts and "output_tokens" not in counts:
-            return None
-        input_tokens = counts.get("input_tokens", 0)
-        output_tokens = counts.get("output_tokens", 0)
-        return Usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=counts.get("total_tokens", input_tokens + output_tokens),
-            thought_tokens=counts.get("thought_tokens"),
-            cached_read_tokens=counts.get("cached_read_tokens"),
-            cached_write_tokens=counts.get("cached_write_tokens"),
-        )
+    call_model: str | None = None
 
 
 class ACPStreamRouter:
+    token_usage_enabled = False
+
     def __init__(self, client: Client, *, context_window_size: int = 128_000) -> None:
         self._client = client
         self._context_window_size = context_window_size
         self._stream_states: dict[str, ACPStreamState] = {}
 
+    def set_call_model(self, session_id: str, model: str | None) -> None:
+        if not model:
+            return
+        state = self._stream_states.get(session_id)
+        if state is not None:
+            state.call_model = model
+
     def wrap_stream(
         self, message: Envelope, stream: AsyncIterable[StreamEvent]
     ) -> AsyncIterable[StreamEvent]:
         session_id = _message_chat_id(message)
-        state = ACPStreamState()
+        state = ACPStreamState(call_model=_message_model(message))
         self._stream_states[session_id] = state
 
         async def iterator() -> AsyncIterator[StreamEvent]:
             try:
                 async for event in stream:
                     await self.publish_event(session_id, event)
-                    # Each usage event reports one model call; sum them for the turn.
-                    state.add_usage(_event_usage(event))
+                    # Only explicit usage events represent completed calls. Stream
+                    # snapshots can repeat and are for context-window updates only.
+                    usage = _event_usage(event)
+                    if (
+                        self.token_usage_enabled
+                        and isinstance(usage, Mapping)
+                        and (counts := _usage_token_counts(usage))
+                    ):
+                        await self._client.session_update(
+                            session_id,
+                            self._token_usage_update(
+                                counts, model=_event_model(event) or state.call_model
+                            ),
+                        )
                     await self._publish_usage_if_changed(
-                        session_id,
-                        state,
-                        _event_usage(event) or getattr(stream, "usage", None),
+                        session_id, state, usage or getattr(stream, "usage", None)
                     )
                     yield event
             finally:
@@ -319,6 +319,11 @@ class ACPStreamRouter:
                 event.data.get("message") or event.data.get("error") or "unknown error"
             )
             await self._send_agent_text(session_id, f"\nError: {message}")
+
+    def _token_usage_update(
+        self, counts: dict[str, int], *, model: str | None = None
+    ) -> object:
+        return SessionUpdateTokenUsage(usage=Usage.model_validate(counts), model=model)
 
     async def _publish_usage_if_changed(
         self,
@@ -693,7 +698,7 @@ class ACPAgentBase:
         prompt: list[ACPPromptBlock],
         session: ACPSession,
         run: ACPPromptRun,
-    ) -> ACPStreamState | None:
+    ) -> None:
         """Run one Bub turn, streaming it through the connection's router."""
         async with self._prompt_lock:
             if run.task is not None and (
@@ -719,7 +724,6 @@ class ACPAgentBase:
                 stream_state is not None and stream_state.sent_text
             ):
                 await self._send_final_text(session.session_id, result.model_output)
-        return stream_state
 
     def _on_background_prompt_done(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.discard(task)
@@ -759,11 +763,22 @@ class ACPAgentBase:
 
             runtime_agent = BubAgent(self.framework)
             self._configure_runtime_agent(runtime_agent, session)
+            self._observe_runtime_agent(runtime_agent, session)
             self._runtime_agents[session.session_id] = runtime_agent
         # Bub's builtin load_state uses this instance for recovery and execution.
         inbound._runtime_agent = runtime_agent
         inbound._mcp_channel = self._mcp_channels.get(session.session_id)
         return inbound
+
+    def _observe_runtime_agent(
+        self, runtime_agent: BubAgent, session: ACPSession
+    ) -> None:
+        def on_llm_call_started(event: LLMCallStarted) -> None:
+            router = active_stream_router.get() or self._stream_router
+            if router is not None and event.request.model:
+                router.set_call_model(session.session_id, event.request.model)
+
+        runtime_agent.events.on(LLMCallStarted, on_llm_call_started)
 
     async def _replace_session_mcp(
         self, session: ACPSession, servers: Sequence[object] | None
@@ -1094,12 +1109,17 @@ class BubACPAgent(ACPAgentBase):
             session_id, AgentMessageChunk(content=TextContentBlock(text=text))
         )
 
+    def _client_supports_token_usage(self) -> bool:
+        session = self.client_tools.capabilities.session
+        return session is not None and session.token_usage is not None
+
     def on_connect(self, conn: Client) -> None:
         self._client = conn
         self.client_tools.connect(conn)
         self._stream_router = ACPStreamRouter(
             conn, context_window_size=self.settings.context_window_size
         )
+        self._stream_router.token_usage_enabled = self._client_supports_token_usage()
         self.client_tools.set_terminal_observer(self._stream_router.attach_terminal)
 
     async def initialize(
@@ -1111,6 +1131,10 @@ class BubACPAgent(ACPAgentBase):
     ) -> InitializeResponse:
         del protocol_version, kwargs
         self.client_tools.set_capabilities(client_capabilities)
+        if self._stream_router is not None:
+            self._stream_router.token_usage_enabled = (
+                self._client_supports_token_usage()
+            )
         capability_meta: dict[str, object] = {}
         for extension in self.extensions:
             capability_meta.update(
@@ -1344,7 +1368,7 @@ class BubACPAgent(ACPAgentBase):
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 task.uncancel()
-            return PromptResponse(stop_reason="cancelled", usage=response.usage)
+            return PromptResponse(stop_reason="cancelled")
         finally:
             self._complete_prompt_run(run)
             for extension in self.extensions:
@@ -1359,11 +1383,8 @@ class BubACPAgent(ACPAgentBase):
         self._require_client()
         if self.settings.send_user_message_updates:
             await self._send_user_message_updates(prompt, session.session_id)
-        stream_state = await self._run_turn(prompt, session, run)
-        return PromptResponse(
-            stop_reason="end_turn",
-            usage=stream_state.prompt_usage() if stream_state else None,
-        )
+        await self._run_turn(prompt, session, run)
+        return PromptResponse(stop_reason="end_turn")
 
     async def _send_user_message_updates(
         self, prompt: list[ACPPromptBlock], session_id: str
@@ -1527,6 +1548,19 @@ def _event_usage(event: StreamEvent) -> object:
     return nested_usage if isinstance(nested_usage, Mapping) else event.data
 
 
+def _event_model(event: StreamEvent) -> str | None:
+    model = event.data.get("model")
+    return model if isinstance(model, str) and model else None
+
+
+def _message_model(message: Envelope) -> str | None:
+    context = field_of(message, "context")
+    if not isinstance(context, Mapping):
+        return None
+    model = context.get("_runtime_model")
+    return model if isinstance(model, str) and model else None
+
+
 def _usage_total_tokens(usage: Mapping[str, object] | None) -> int | None:
     if usage is None:
         return None
@@ -1549,21 +1583,33 @@ def _usage_token_counts(usage: Mapping[str, object]) -> dict[str, int]:
     output_details = _usage_details(
         usage, "completion_tokens_details", "output_tokens_details"
     )
-    cached_read_tokens = _first_token_count(usage, "cache_read_input_tokens")
+    input_tokens = _first_token_count(usage, "input_tokens", "prompt_tokens")
+    output_tokens = _first_token_count(usage, "output_tokens", "completion_tokens")
+    total_tokens = (
+        input_tokens + output_tokens
+        if input_tokens is not None and output_tokens is not None
+        else _usage_total_tokens(usage)
+    )
+    if total_tokens is None:
+        return {}
+    cached_read_tokens = _first_token_count(
+        usage, "cached_tokens", "cache_read_input_tokens"
+    )
     if cached_read_tokens is None:
         cached_read_tokens = _first_token_count(input_details, "cached_tokens")
+    thought_tokens = _first_token_count(usage, "reasoning_tokens")
+    if thought_tokens is None:
+        thought_tokens = _first_token_count(output_details, "reasoning_tokens")
     candidates = {
-        "input_tokens": _first_token_count(usage, "input_tokens", "prompt_tokens"),
-        "output_tokens": _first_token_count(
-            usage, "output_tokens", "completion_tokens"
-        ),
-        "total_tokens": _usage_total_tokens(usage),
-        "thought_tokens": _first_token_count(output_details, "reasoning_tokens"),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "thought_tokens": thought_tokens,
         "cached_read_tokens": cached_read_tokens,
-        "cached_write_tokens": _first_token_count(usage, "cache_creation_input_tokens"),
+        "cached_write_tokens": _first_token_count(
+            usage, "cache_write_tokens", "cache_creation_input_tokens"
+        ),
     }
-    if candidates["input_tokens"] is None and candidates["output_tokens"] is None:
-        return {}
     return {key: value for key, value in candidates.items() if value is not None}
 
 

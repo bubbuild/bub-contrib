@@ -65,15 +65,15 @@ wheels = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "1.2.0rc1"
+version = "1.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pydantic-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e5/b9/570246f21802acfa816a10c8e349ef54902b6f32156ab9bb8c8c214e51d3/agent_client_protocol-1.2.0rc1.tar.gz", hash = "sha256:1e72d90197cb355c1d62e2d3ed084047e5986b7ec5d9d20435bf33fa730d3bf1", size = 218877, upload-time = "2026-11-30T16:11:53.195Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/9d/f0747406b27b426c84a914f70e2561d9782feaf7c53981ce9ece07853e68/agent_client_protocol-1.2.0.tar.gz", hash = "sha256:bfb75257554e411e2a47ca9bbc093d4414b7b39ad00e4ab5d7631eeb945abc25", size = 253154, upload-time = "2026-12-27T19:38:53.63Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/64/a7/dedbfb4c84d06c64c50d63589b5b723f2076beee4735b90233d77759f29a/agent_client_protocol-1.2.0rc1-py3-none-any.whl", hash = "sha256:1dff44a39d0920498fcb1a6dfab8d70b76b43c815f118275f95da864b829ca82", size = 147167, upload-time = "2026-11-30T16:11:52.177Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/06/265d440b39de29cd92c43b5ffc1956a30e292ce1ca5ad239778033e3e7bc/agent_client_protocol-1.2.0-py3-none-any.whl", hash = "sha256:75dd74c64218eae11574c459299807b231a48d39efca4fbf4539bfaad1d82b82", size = 158060, upload-time = "2026-12-27T19:38:52.661Z" },
 ]
 
 [package.optional-dependencies]
@@ -490,7 +490,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-client-protocol", specifier = "==1.2.0rc1" },
+    { name = "agent-client-protocol", specifier = "==1.2.0" },
     { name = "agent-client-protocol", extras = ["http"], marker = "extra == 'http'" },
     { name = "bub", extras = ["app"], git = "https://github.com/bubbuild/bub.git?branch=main" },
     { name = "bub-mcp", editable = "packages/bub-mcp" },

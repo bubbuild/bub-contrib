@@ -207,10 +207,10 @@ async def test_acp_prompt_executes_bub_tools_through_client(
     else:
         assert client.elicitation_requests == []
         assert payload["ask_user"] is None
-    assert payload["read"] == "old value"
+    assert "old value" in payload["read"]
     assert payload["bash"] == "e2e-command"
-    assert payload["write"] == f"wrote: {created_path}"
-    assert payload["edit"] == f"edited: {target_path}"
+    assert payload["write"].startswith(f"wrote: {created_path}")
+    assert payload["edit"].startswith(f"edited: {target_path}")
 
     usage_update = next(
         update

@@ -166,7 +166,9 @@ def test_channel_manager_on_receive_to_process_inbound() -> None:
         framework.bind_channel_router(CaptureRouter())
 
         await manager.on_receive(inbound)
-        msg = await asyncio.wait_for(manager._messages.get(), timeout=2.0)
+        queued = await asyncio.wait_for(manager._messages.get(), timeout=2.0)
+        msg = queued.take() if hasattr(queued, "take") else queued
+        assert msg is not None
         assert msg.session_id == "dingtalk:204818006723348842"
         assert msg.content == "test"
 

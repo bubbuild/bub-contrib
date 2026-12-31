@@ -7,11 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from bub.core.tools import ToolContext
 from bub.model_selection import ModelOptions
 from bub.streaming import AsyncStreamEvents, StreamEvent, StreamState
-from bub.core.tools import ToolContext
 from bub.turn import TurnResult
-
 from bub_acp_server.agent import run_acp_agent
 
 
@@ -57,13 +56,16 @@ class E2EFramework:
         self, inbound: Any, stream_output: bool = False
     ) -> TurnResult:
         assert stream_output is True
+        state: dict[str, Any] = {
+            "session_id": inbound.session_id,
+            "_runtime_workspace": str(self.workspace),
+        }
+        if getattr(inbound, "_runtime_environment", None) is not None:
+            state["_runtime_environment"] = inbound._runtime_environment
         context = ToolContext(
             tape=cast(Any, object()),
             run_id="e2e-run",
-            state={
-                "session_id": inbound.session_id,
-                "_runtime_workspace": str(self.workspace),
-            },
+            state=state,
         )
         read_result = await inbound._runtime_agent.tools["fs.read"].run(
             path="target.txt", offset=1, limit=1, context=context

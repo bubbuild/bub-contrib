@@ -481,8 +481,122 @@ async def test_session_tools_override_configured_mcp_and_restore_on_close(
         runtime_agent = agent._runtime_agents[session.session_id]
         await agent.close_session(session.session_id)
         assert await runtime_agent.tools["mcp.shared_echo"].run() == "configured"
+        assert runtime_agent.tools["mcp"].exposure == "auto"
         await configured._manager.stop()
         assert "mcp.shared_echo" not in runtime_agent.tools
+        assert runtime_agent.tools["mcp"].exposure == "command"
+    finally:
+        await agent.shutdown()
+        await configured._manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_acp_mcp_list_tool_reflects_session_and_configured_servers(
+    framework, clients, tmp_path, monkeypatch
+):
+    from bub import hookimpl
+    from bub.hooks.interception import LLMCallDecision
+
+    configured = mcp_plugin.MCPPlugin(framework)
+    framework.plugin_manager.register(configured, name="mcp")
+    recorded: list[tuple[set[str], str]] = []
+
+    class RecordModelSurface:
+        @hookimpl
+        def before_llm_call(self, request, state):
+            del state
+            tools = set(request.tool_names)
+            system = "\n".join(m.text for m in request.messages if m.role == "system")
+            recorded.append((tools, system))
+            return LLMCallDecision.finish("ok")
+
+    framework.plugin_manager.register(RecordModelSurface(), name="record-surface")
+    monkeypatch.setattr(LodyExtension, "_schedule_session_title", lambda *a, **k: None)
+    agent = make_agent(framework)
+    client = Client()
+    agent.on_connect(client)
+
+    async def run_mcp_command(session_id: str) -> str:
+        start = len(client.updates)
+        await agent.prompt(
+            session_id=session_id, prompt=[TextContentBlock(text=",mcp")]
+        )
+        chunks = [
+            update.content.text
+            for sid, update in client.updates[start:]
+            if sid == session_id
+            and getattr(update, "session_update", None) == "agent_message_chunk"
+        ]
+        return "".join(chunks)
+
+    empty = await agent.new_session(cwd=str(tmp_path))
+    session_only = await agent.new_session(
+        cwd=str(tmp_path), mcp_servers=[stdio("session", "local")]
+    )
+    try:
+        # 0 configured servers: model sees neither mcp nor tool_describe, while ,mcp still works.
+        await agent.prompt(
+            session_id=empty.session_id, prompt=[TextContentBlock(text="hello")]
+        )
+        empty_tools, empty_system = recorded[-1]
+        assert "mcp" not in empty_tools
+        assert "tool_describe" not in empty_tools
+        assert "<deferred_tools>" not in empty_system
+        assert await run_mcp_command(empty.session_id) == "No MCP servers configured."
+
+        # Session-only MCP: model sees deferred mcp + remote tool, and ,mcp lists the session server.
+        await agent.prompt(
+            session_id=session_only.session_id, prompt=[TextContentBlock(text="hello")]
+        )
+        session_tools, session_system = recorded[-1]
+        assert "tool_describe" in session_tools
+        assert "mcp" not in session_tools
+        assert "- mcp_local_echo" in session_system.splitlines()
+        assert "- mcp" in session_system.splitlines()
+        listed = await run_mcp_command(session_only.session_id)
+        assert "- local" in listed
+        assert "mcp.local_echo" in listed
+
+        # Clearing session MCP via reload restores command-only visibility.
+        await agent.load_session(
+            cwd=str(tmp_path), session_id=session_only.session_id, mcp_servers=[]
+        )
+        await agent.prompt(
+            session_id=session_only.session_id, prompt=[TextContentBlock(text="hello")]
+        )
+        cleared_tools, cleared_system = recorded[-1]
+        assert "mcp" not in cleared_tools
+        assert "tool_describe" not in cleared_tools
+        assert "<deferred_tools>" not in cleared_system
+        assert (
+            await run_mcp_command(session_only.session_id)
+            == "No MCP servers configured."
+        )
+
+        # Global + session MCP: ,mcp merges both and session overrides colliding names.
+        configured._manager._server_configs = {
+            "global": {"command": "global"},
+            "shared": {"command": "broken"},
+        }
+        await configured._manager.connect()
+        merged = await agent.new_session(
+            cwd=str(tmp_path),
+            mcp_servers=[stdio("session", "local"), stdio("override", "shared")],
+        )
+        merged_output = await run_mcp_command(merged.session_id)
+        assert "- global" in merged_output
+        assert "- local" in merged_output
+        assert "- shared\n  Status: Connected" in merged_output
+        assert "Not connected" not in merged_output
+
+        # Clearing session MCP reverts shared back to the configured server.
+        await agent.load_session(
+            cwd=str(tmp_path), session_id=merged.session_id, mcp_servers=[]
+        )
+        reverted_output = await run_mcp_command(merged.session_id)
+        assert "- global" in reverted_output
+        assert "- local" not in reverted_output
+        assert "- shared\n  Status: Not connected" in reverted_output
     finally:
         await agent.shutdown()
         await configured._manager.stop()

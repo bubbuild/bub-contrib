@@ -6,9 +6,9 @@ import functools
 import json
 from collections.abc import AsyncIterator, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict, final
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import bub
 import fastmcp
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from bub.framework import BubFramework
 
 TOOL_PREFIX = "mcp."
+MCP_LIST_TOOL_NAME = "mcp"
 TEXT_OUTPUT_SCHEMA: dict[str, Any] = {"type": "string"}
 
 type ResultMode = Literal["text", "structured", "wrapped"]
@@ -161,6 +162,47 @@ class MCPServerState:
     error: str | None = None
 
 
+@dataclass
+class _AgentMCPState:
+    managers: list[MCPManager] = field(default_factory=list)
+    originals: dict[str, Tool | None] = field(default_factory=dict)
+    installed: dict[str, Tool] = field(default_factory=dict)
+
+
+_agent_states: WeakKeyDictionary[BubAgent, _AgentMCPState] = WeakKeyDictionary()
+
+
+def _sync_agent_tools(agent: BubAgent) -> None:
+    state = _agent_states.get(agent)
+    if state is None:
+        return
+    desired: dict[str, Tool] = {}
+    list_deferred: bool | None = None
+    for manager in state.managers:
+        desired.update(manager.tools)
+        if manager._servers:
+            list_deferred = manager.settings.deferred_tools
+    if list_deferred is not None:
+        desired[MCP_LIST_TOOL_NAME] = replace(
+            _mcp_list_tool(), exposure="auto", deferred=list_deferred
+        )
+    for name in list(state.installed.keys() - desired.keys()):
+        installed = state.installed.pop(name)
+        original = state.originals.pop(name, None)
+        if agent.tools.get(name) is installed:
+            if original is None:
+                agent.tools.pop(name, None)
+            else:
+                agent.tools[name] = original
+    for name, bound_tool in desired.items():
+        if name not in state.installed:
+            state.originals[name] = agent.tools.get(name)
+        state.installed[name] = bound_tool
+        agent.tools[name] = bound_tool
+    if not state.managers:
+        _agent_states.pop(agent, None)
+
+
 class MCPManager:
     """Own MCP server connections and bind their tools to Bub Agents."""
 
@@ -170,9 +212,7 @@ class MCPManager:
         self._lock = asyncio.Lock()
         self._bootstrap_task: asyncio.Task[None] | None = None
         self._servers: dict[str, MCPServerState] = {}
-        self._bindings: WeakKeyDictionary[
-            BubAgent, dict[str, tuple[Tool, Tool | None]]
-        ] = WeakKeyDictionary()
+        self._agents: WeakSet[BubAgent] = WeakSet()
 
     @classmethod
     def from_server_configs(
@@ -219,9 +259,12 @@ class MCPManager:
                 server.client = None
                 server.connected = False
 
-        for agent, bindings in list(self._bindings.items()):
-            self._restore_tools(agent, bindings)
-        self._bindings.clear()
+        for agent in list(self._agents):
+            state = _agent_states.get(agent)
+            if state is not None and self in state.managers:
+                state.managers.remove(self)
+                _sync_agent_tools(agent)
+        self._agents.clear()
 
         for client in clients:
             await self._close_client(client)
@@ -238,31 +281,15 @@ class MCPManager:
 
     def bind_agent(self, agent: BubAgent) -> None:
         """Refresh this channel's tools on an Agent, preserving name collisions."""
-        previous = self._bindings.pop(agent, {})
-        tools = self.tools
-        self._restore_tools(
-            agent,
-            {name: binding for name, binding in previous.items() if name not in tools},
-        )
-        bindings = {}
-        for name, remote_tool in tools.items():
-            original = previous[name][1] if name in previous else agent.tools.get(name)
-            bindings[name] = (remote_tool, original)
-            agent.tools[name] = remote_tool
-        if bindings:
-            self._bindings[agent] = bindings
-
-    @staticmethod
-    def _restore_tools(
-        agent: BubAgent, bindings: dict[str, tuple[Tool, Tool | None]]
-    ) -> None:
-        for name, (installed, original) in bindings.items():
-            if agent.tools.get(name) is not installed:
-                continue
-            if original is None:
-                agent.tools.pop(name, None)
-            else:
-                agent.tools[name] = original
+        state = _agent_states.setdefault(agent, _AgentMCPState())
+        if self in state.managers:
+            state.managers.remove(self)
+        if self._servers:
+            state.managers.append(self)
+            self._agents.add(agent)
+        else:
+            self._agents.discard(agent)
+        _sync_agent_tools(agent)
 
     async def bind_runtime_tools(
         self, framework: BubFramework, message: Envelope
@@ -534,15 +561,35 @@ def _render_server_list(result: MCPServerList) -> str:
 
 @functools.cache
 def _mcp_list_tool() -> Tool:
-    # Built on first use, so modules importing this one create no tools.
-    return tool(name="mcp", context=True, renderer=_render_server_list)(mcp_list)
+    # Command-only until a manager with configured servers binds a model-facing tool.
+    return tool(
+        name=MCP_LIST_TOOL_NAME,
+        context=True,
+        exposure="command",
+        renderer=_render_server_list,
+    )(mcp_list)
 
 
 def mcp_list(*, context: ToolContext) -> MCPServerList:
     """List configured MCP servers."""
-    manager = context.state.get("mcp")
-    if not isinstance(manager, MCPManager):
+    agent = context.state.get("_runtime_agent")
+    try:
+        state = _agent_states.get(agent) if agent is not None else None
+    except TypeError:
+        state = None
+    managers: list[MCPManager] = []
+    state_manager = context.state.get("mcp")
+    if isinstance(state_manager, MCPManager) and (
+        state is None or state_manager not in state.managers
+    ):
+        managers.append(state_manager)
+    if state is not None:
+        managers.extend(state.managers)
+    if not managers:
         raise RuntimeError("MCP manager is not available in state")
+    servers: dict[str, MCPServerState] = {}
+    for manager in managers:
+        servers.update(manager.list())
     return {
         "servers": {
             name: {
@@ -550,7 +597,7 @@ def mcp_list(*, context: ToolContext) -> MCPServerList:
                 "tools": [tool.name for tool in server.tools],
                 "error": server.error,
             }
-            for name, server in manager.list().items()
+            for name, server in servers.items()
         }
     }
 

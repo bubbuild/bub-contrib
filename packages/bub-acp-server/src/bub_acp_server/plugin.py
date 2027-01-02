@@ -11,6 +11,7 @@ from bub import hookimpl
 from bub.channels import Channel
 from bub.channels.contracts import MessageHandler
 from bub.envelope import Envelope, field_of
+from bub.environment import ENVIRONMENT_STATE_KEY
 from bub.turn import TurnState
 
 from bub_acp_server.agent import (
@@ -77,6 +78,11 @@ class ACPServerPlugin:
         reasoning_effort = context.get("_runtime_reasoning_effort")
         if isinstance(reasoning_effort, str) and reasoning_effort:
             state["reasoning_effort"] = reasoning_effort
+        if (
+            isinstance(message, ACPInboundMessage)
+            and message._runtime_environment is not None
+        ):
+            state[ENVIRONMENT_STATE_KEY] = message._runtime_environment
         return state
 
     @hookimpl

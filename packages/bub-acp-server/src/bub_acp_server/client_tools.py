@@ -3,13 +3,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast, final
-from weakref import WeakValueDictionary
 
-import republic
 from acp.interfaces import Client
 from acp.schema import (
     ClientCapabilities,
@@ -18,30 +17,24 @@ from acp.schema import (
     TerminalOutputResponse,
     WaitForTerminalExitResponse,
 )
-from bub.core.tools import Tool, ToolContext, content_result
+from bub.builtin.environment import environment_from_state
+from bub.builtin.tools import fs_read as builtin_fs_read
+from bub.builtin.tools import fs_write as builtin_fs_write
+from bub.core.tools import Tool, ToolContext
+from bub.environment import (
+    ENVIRONMENT_STATE_KEY,
+    CallTool,
+    Environment,
+    LocalEnvironment,
+    Process,
+)
 from pydantic import BaseModel, TypeAdapter
 
 type TerminalObserver = Callable[[str, str, str], Awaitable[None]]
 
-IMAGE_MEDIA_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
-
-
-_file_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-
-
-def _file_lock(path: Path) -> asyncio.Lock:
-    key = os.path.normcase(os.path.realpath(path))
-    lock = _file_locks.get(key)
-    if lock is None:
-        lock = _file_locks[key] = asyncio.Lock()
-    return lock
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 120
+TIMEOUT_TAIL_LINES = 20
+TIMEOUT_TAIL_CHARS = 2_000
 
 
 class AskUserInput(BaseModel):
@@ -54,6 +47,68 @@ class AskUserResult(TypedDict):
     action: str
     """accept, decline, cancel, or a client-specific action."""
     content: NotRequired[dict[str, str | int | float | bool | list[str]]]
+
+
+class ACPEnvironment(Environment):
+    """Delegate text file reads/writes through an ACP client while preserving the base environment."""
+
+    def __init__(
+        self,
+        base: Environment,
+        runtime: ACPClientToolRuntime,
+        session_id: str,
+    ) -> None:
+        self._base = base
+        self.workspace = base.workspace
+        self._runtime = runtime
+        self._session_id = session_id
+
+    async def spawn(
+        self,
+        command: str | Sequence[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Process:
+        return await self._base.spawn(command, cwd=cwd, env=env)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._base.read_bytes(path)
+
+    async def read_text(self, path: str) -> str:
+        fs = self._runtime.capabilities.fs
+        if fs is not None and fs.read_text_file:
+            return await self._runtime.read_text_file(Path(path), self._session_id)
+        return await self._base.read_text(path)
+
+    async def write_text(self, path: str, content: str) -> None:
+        fs = self._runtime.capabilities.fs
+        if fs is not None and fs.write_text_file:
+            await self._runtime.write_text_file(Path(path), content, self._session_id)
+            return
+        await self._base.write_text(path, content)
+
+    def resolve_path(self, path: str) -> str:
+        return self._base.resolve_path(path)
+
+    async def run_code(
+        self,
+        code: str,
+        *,
+        tools: Sequence[str],
+        call_tool: CallTool,
+        write: Callable[[str], None],
+    ) -> Any:
+        return await self._base.run_code(
+            code, tools=tools, call_tool=call_tool, write=write
+        )
+
+    async def close(self) -> None:
+        return None  # base environment lifecycle is owned by BubFramework
+
+
+class _LocalACPEnvironment(ACPEnvironment, LocalEnvironment):
+    """ACPEnvironment wrapping a LocalEnvironment so Bub's cross-session local fs.edit lock applies."""
 
 
 class ACPClientToolRuntime:
@@ -75,107 +130,55 @@ class ACPClientToolRuntime:
     def set_terminal_observer(self, observer: TerminalObserver | None) -> None:
         self._terminal_observer = observer
 
-    async def read_file(
-        self,
-        path: str,
-        offset: int,
-        limit: int | None,
-        context: ToolContext,
-    ) -> str:
-        return await self._read_text_file(
-            _resolve_path(context, path), offset, limit, context
-        )
+    def has_full_fs_capabilities(self) -> bool:
+        fs = self._capabilities.fs
+        return fs is not None and bool(fs.read_text_file and fs.write_text_file)
 
-    async def _read_text_file(
-        self, resolved_path: Path, offset: int, limit: int | None, context: ToolContext
-    ) -> str:
+    def wrap_environment(
+        self,
+        base: Environment | None,
+        workspace: str | Path,
+        session_id: str,
+    ) -> ACPEnvironment:
+        if base is None or type(base) is LocalEnvironment:
+            return _LocalACPEnvironment(LocalEnvironment(workspace), self, session_id)
+        return ACPEnvironment(base, self, session_id)
+
+    async def read_text_file(self, resolved_path: Path, session_id: str) -> str:
         client = self._require_client()
-        fs_capabilities = self._capabilities.fs
-        if fs_capabilities is None or not fs_capabilities.read_text_file:
+        fs = self._capabilities.fs
+        if fs is None or not fs.read_text_file:
             raise RuntimeError("ACP client does not support fs/read_text_file")
         response = await client.read_text_file(
             path=str(resolved_path),
-            session_id=_session_id(context),
-            line=max(0, offset) + 1,
-            limit=limit,
+            session_id=session_id,
         )
         return response.content
 
-    async def read_image(self, path: str, context: ToolContext) -> dict[str, Any]:
-        resolved_path = _resolve_path(context, path)
-        media_type = IMAGE_MEDIA_TYPES[resolved_path.suffix.lower()]
-        size = resolved_path.stat().st_size
-        if size > MAX_IMAGE_BYTES:
-            raise RuntimeError(
-                f"image is too large to show: {resolved_path} "
-                f"({size} bytes, limit {MAX_IMAGE_BYTES})"
-            )
-        data = await asyncio.to_thread(resolved_path.read_bytes)
-        return content_result(
-            [
-                f"Image {resolved_path.name} ({media_type}, {len(data)} bytes):",
-                republic.image(data, media_type=media_type),
-            ]
-        )
-
-    async def write_file(
-        self,
-        path: str,
-        content: str,
-        context: ToolContext,
-    ) -> str:
-        resolved_path = _resolve_path(context, path)
-        async with _file_lock(resolved_path):
-            await self._write_text_file(resolved_path, content, context)
-        return f"wrote: {resolved_path}"
-
-    async def _write_text_file(
-        self, resolved_path: Path, content: str, context: ToolContext
+    async def write_text_file(
+        self, resolved_path: Path, content: str, session_id: str
     ) -> None:
         client = self._require_client()
-        fs_capabilities = self._capabilities.fs
-        if fs_capabilities is None or not fs_capabilities.write_text_file:
+        fs = self._capabilities.fs
+        if fs is None or not fs.write_text_file:
             raise RuntimeError("ACP client does not support fs/write_text_file")
         await client.write_text_file(
             content=content,
             path=str(resolved_path),
-            session_id=_session_id(context),
+            session_id=session_id,
         )
-
-    async def edit_file(
-        self,
-        path: str,
-        old: str,
-        new: str,
-        start: int,
-        context: ToolContext,
-    ) -> str:
-        if not old:
-            raise ValueError("old must not be empty")
-        if start < 0:
-            raise ValueError("start must be non-negative")
-        resolved_path = _resolve_path(context, path)
-        async with _file_lock(resolved_path):
-            text = await self._read_text_file(resolved_path, 0, None, context)
-            lines = text.splitlines(keepends=True)
-            prefix, to_replace = "".join(lines[:start]), "".join(lines[start:])
-            if old not in to_replace:
-                raise ValueError(
-                    f"{old!r} not found in {resolved_path} from line {start}"
-                )
-            await self._write_text_file(
-                resolved_path, prefix + to_replace.replace(old, new), context
-            )
-        return f"edited: {resolved_path}"
 
     async def bash(
         self,
         command: str,
         cwd: str | None,
-        timeout_seconds: int,
+        timeout_seconds: int | None,
         background: bool,
         context: ToolContext,
     ) -> str:
+        effective_timeout = (
+            None if background else _bash_timeout(timeout_seconds, context)
+        )
         client = self._require_terminal_client()
         session_id = _session_id(context)
         target_cwd = _resolve_cwd(context, cwd)
@@ -192,7 +195,7 @@ class ACPClientToolRuntime:
 
         try:
             try:
-                async with asyncio.timeout(timeout_seconds):
+                async with asyncio.timeout(effective_timeout):
                     status = await client.wait_for_terminal_exit(
                         session_id=session_id,
                         terminal_id=terminal.terminal_id,
@@ -208,10 +211,21 @@ class ACPClientToolRuntime:
                     session_id=session_id,
                     terminal_id=terminal.terminal_id,
                 )
-                return (
-                    f"command timed out after {timeout_seconds} seconds "
+                result = (
+                    f"command timed out after {effective_timeout} seconds "
                     "and was terminated"
                 )
+                with contextlib.suppress(Exception):
+                    captured = await client.terminal_output(
+                        session_id=session_id,
+                        terminal_id=terminal.terminal_id,
+                    )
+                    if captured.output:
+                        result += (
+                            f"\noutput_chars: {len(captured.output)}\n"
+                            f"output_tail:\n{_timeout_tail(captured.output)}"
+                        )
+                return result
 
             output = await client.terminal_output(
                 session_id=session_id,
@@ -238,10 +252,12 @@ class ACPClientToolRuntime:
             session_id=_session_id(context), terminal_id=shell_id
         )
         output = response.output
-        start = max(0, min(offset, len(output)))
-        end = len(output) if limit is None else min(len(output), start + max(0, limit))
+        total = len(output)
+        start = max(0, min(offset, total))
+        end = total if limit is None else min(total, start + max(0, limit))
         body = output[start:end].rstrip() or "(no output)"
-        return _render_terminal_output(shell_id, response, end, body)
+        eof = response.exit_status is not None and end == total
+        return _render_terminal_output(shell_id, response, start, end, total, eof, body)
 
     async def kill_bash(self, shell_id: str, context: ToolContext) -> str:
         client = self._require_terminal_client()
@@ -294,13 +310,13 @@ class ACPClientToolRuntime:
 
 
 def build_client_tools(runtime: ACPClientToolRuntime) -> dict[str, Tool]:
-    """Build supported client tools, leaving unsupported tools on the agent intact."""
+    """Build ACP-specific client tools (terminal and elicitation); fs tools use ACPEnvironment."""
 
     @partial(Tool.from_callable, name="bash", context=True, exposure="direct")
     async def bash(
         command: str,
         cwd: str | None = None,
-        timeout_seconds: int = 30,
+        timeout_seconds: int | None = None,
         background: bool = False,
         *,
         context: ToolContext,
@@ -324,44 +340,6 @@ def build_client_tools(runtime: ACPClientToolRuntime) -> dict[str, Tool]:
         """Terminate an ACP client terminal process."""
         return await runtime.kill_bash(shell_id, context)
 
-    @partial(Tool.from_callable, name="fs.read", context=True, exposure="direct")
-    async def fs_read(
-        path: str,
-        offset: int = 0,
-        limit: int | None = None,
-        *,
-        context: ToolContext,
-    ) -> str | dict[str, Any]:
-        """Read a text file through the ACP client filesystem.
-
-        PNG, JPEG, WebP and GIF files are returned as images instead of text.
-        """
-        if Path(path).suffix.lower() in IMAGE_MEDIA_TYPES:
-            return await runtime.read_image(path, context)
-        return await runtime.read_file(path, offset, limit, context)
-
-    @partial(Tool.from_callable, name="fs.write", context=True, exposure="direct")
-    async def fs_write(
-        path: str,
-        content: str,
-        *,
-        context: ToolContext,
-    ) -> str:
-        """Write a text file through the ACP client filesystem."""
-        return await runtime.write_file(path, content, context)
-
-    @partial(Tool.from_callable, name="fs.edit", context=True, exposure="direct")
-    async def fs_edit(
-        path: str,
-        old: str,
-        new: str,
-        start: int = 0,
-        *,
-        context: ToolContext,
-    ) -> str:
-        """Edit a text file through the ACP client filesystem."""
-        return await runtime.edit_file(path, old, new, start, context)
-
     async def ask_user_tool(*, context: ToolContext, **payload: Any) -> AskUserResult:
         return await runtime.ask_user(AskUserInput.model_validate(payload), context)
 
@@ -379,6 +357,36 @@ def build_client_tools(runtime: ACPClientToolRuntime) -> dict[str, Tool]:
         output_schema=TypeAdapter(AskUserResult).json_schema(),
     )
 
+    @partial(Tool.from_callable, name="fs.read", context=True, exposure="direct")
+    async def fs_read(
+        path: str,
+        offset: int = 0,
+        limit: int | None = None,
+        *,
+        context: ToolContext,
+    ) -> Any:
+        """Read a text file through the ACP client filesystem."""
+        return await builtin_fs_read.run(
+            path=path,
+            offset=offset,
+            limit=limit,
+            context=_acp_fs_context(runtime, context),
+        )
+
+    @partial(Tool.from_callable, name="fs.write", context=True, exposure="direct")
+    async def fs_write(
+        path: str,
+        content: str,
+        *,
+        context: ToolContext,
+    ) -> Any:
+        """Write a text file through the ACP client filesystem."""
+        return await builtin_fs_write.run(
+            path=path,
+            content=content,
+            context=_acp_fs_context(runtime, context),
+        )
+
     tools: list[Tool] = []
     capabilities = runtime.capabilities
     if (
@@ -388,14 +396,20 @@ def build_client_tools(runtime: ACPClientToolRuntime) -> dict[str, Tool]:
         tools.append(ask_user)
     if capabilities.terminal:
         tools.extend((bash, bash_output, kill_bash))
-    if fs := capabilities.fs:
+    if (fs := capabilities.fs) is not None and not runtime.has_full_fs_capabilities():
         if fs.read_text_file:
             tools.append(fs_read)
-        if fs.write_text_file:
+        elif fs.write_text_file:
             tools.append(fs_write)
-        if fs.read_text_file and fs.write_text_file:
-            tools.append(fs_edit)
     return {item.name: item for item in tools}
+
+
+def _acp_fs_context(runtime: ACPClientToolRuntime, context: ToolContext) -> ToolContext:
+    base = environment_from_state(context.state)
+    env = runtime.wrap_environment(
+        base, _resolve_cwd(context, None), _session_id(context)
+    )
+    return replace(context, state={**context.state, ENVIRONMENT_STATE_KEY: env})
 
 
 def _session_id(context: ToolContext) -> str:
@@ -446,10 +460,40 @@ def _terminal_exit_code(response: TerminalOutputResponse) -> str:
     return str(response.exit_status.exit_code)
 
 
+def _bash_timeout(timeout_seconds: int | None, context: ToolContext) -> int:
+    if timeout_seconds is None:
+        settings = getattr(context.state.get("_runtime_agent"), "settings", None)
+        configured = getattr(settings, "bash_timeout_seconds", None)
+        if configured is not None:
+            timeout_seconds = configured
+        elif raw := os.getenv("BUB_BASH_TIMEOUT_SECONDS"):
+            try:
+                timeout_seconds = int(raw)
+            except ValueError as exc:
+                raise ValueError(
+                    "BUB_BASH_TIMEOUT_SECONDS must be a positive integer"
+                ) from exc
+        else:
+            timeout_seconds = DEFAULT_COMMAND_TIMEOUT_SECONDS
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    return timeout_seconds
+
+
+def _timeout_tail(output: str) -> str:
+    lines = output[-(TIMEOUT_TAIL_CHARS + 1) :].splitlines(keepends=True)
+    if len(output) > TIMEOUT_TAIL_CHARS and len(lines) > 1:
+        lines = lines[1:]
+    return "".join(lines[-TIMEOUT_TAIL_LINES:])[-TIMEOUT_TAIL_CHARS:]
+
+
 def _render_terminal_output(
     shell_id: str,
     response: TerminalOutputResponse,
-    next_offset: int,
+    start: int,
+    end: int,
+    total: int,
+    eof: bool,
     body: str,
 ) -> str:
     status = "exited" if response.exit_status is not None else "running"
@@ -457,6 +501,8 @@ def _render_terminal_output(
         f"id: {shell_id}\n"
         f"status: {status}\n"
         f"exit_code: {_terminal_exit_code(response)}\n"
-        f"next_offset: {next_offset}\n"
+        f"range: {start}-{end}/{total}\n"
+        f"next_offset: {end}\n"
+        f"eof: {str(eof).lower()}\n"
         f"output:\n{body}"
     )

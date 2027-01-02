@@ -73,6 +73,7 @@ from bub.core.tape import (
     session_tape_name,
 )
 from bub.envelope import Envelope, content_of, field_of
+from bub.environment import Environment, LocalEnvironment
 from bub.errors import BubError
 from bub.model_selection import ModelChoice, ModelOptions
 from bub.streaming import StreamEvent
@@ -453,6 +454,7 @@ active_stream_router: ContextVar[ACPStreamRouter | None] = ContextVar(
 @dataclass
 class ACPInboundMessage(ChannelMessage):
     _runtime_agent: BubAgent | None = None
+    _runtime_environment: Environment | None = None
     _mcp_channel: MCPChannel | None = None
 
 
@@ -707,6 +709,10 @@ class ACPAgentBase:
             ):
                 raise RequestError.invalid_request({"sessionId": session.session_id})
             inbound = self._build_inbound(prompt, session)
+            if isinstance(inbound, ACPInboundMessage):
+                inbound._runtime_environment = await self._environment_for(
+                    session, inbound.session_id
+                )
             run.started.set()
             router = self._require_stream_router()
             token = active_stream_router.set(router)
@@ -769,6 +775,12 @@ class ACPAgentBase:
         inbound._runtime_agent = runtime_agent
         inbound._mcp_channel = self._mcp_channels.get(session.session_id)
         return inbound
+
+    async def _environment_for(
+        self, session: ACPSession, bub_session_id: str
+    ) -> Environment | None:
+        del session, bub_session_id
+        return None
 
     def _observe_runtime_agent(
         self, runtime_agent: BubAgent, session: ACPSession
@@ -1099,6 +1111,21 @@ class BubACPAgent(ACPAgentBase):
         runtime_agent.tools.update(build_client_tools(self.client_tools))
         for extension in self.extensions:
             extension.runtime_agent_created(runtime_agent, session)
+
+    async def _environment_for(
+        self, session: ACPSession, bub_session_id: str
+    ) -> Environment | None:
+        get_environment = getattr(self.framework, "get_environment", None)
+        base = (
+            await get_environment(bub_session_id) if callable(get_environment) else None
+        )
+        if self.client_tools.has_full_fs_capabilities():
+            return self.client_tools.wrap_environment(
+                base, session.cwd, session.session_id
+            )
+        if base is None or type(base) is LocalEnvironment:
+            return LocalEnvironment(session.cwd)
+        return None
 
     async def _session_ended(self, session_id: str) -> None:
         for extension in self.extensions:

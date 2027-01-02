@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import republic
@@ -15,17 +17,21 @@ from acp.schema import (
 )
 from bub.builtin import tools as builtin_tools
 from bub.core.tools import ToolContext, is_content_result, result_content
+from bub.environment import ENVIRONMENT_STATE_KEY, Environment, LocalEnvironment
 from bub.streaming import StreamEvent
-from bub_acp_server import client_tools as client_tools_module
 from bub_acp_server.agent import ACPStreamRouter
-from bub_acp_server.client_tools import ACPClientToolRuntime, build_client_tools
+from bub_acp_server.client_tools import (
+    ACPClientToolRuntime,
+    ACPEnvironment,
+    build_client_tools,
+)
 
 BUILTIN_TOOLS = {tool.name: tool for tool in builtin_tools.TOOLS}
 
 
 class FakeClient:
     def __init__(self) -> None:
-        self.read_content = "line two"
+        self.read_content = "line one\nline two\n"
         self.read_requests: list[dict[str, object]] = []
         self.write_requests: list[dict[str, object]] = []
         self.create_requests: list[dict[str, object]] = []
@@ -76,25 +82,38 @@ class FakeClient:
         self.release_requests.append(kwargs)
 
 
-def _runtime(client: FakeClient) -> ACPClientToolRuntime:
+def _runtime(
+    client: FakeClient,
+    *,
+    read: bool = True,
+    write: bool = True,
+    terminal: bool = True,
+) -> ACPClientToolRuntime:
     runtime = ACPClientToolRuntime()
     runtime.connect(cast(Any, client))
     runtime.set_capabilities(
         ClientCapabilities(
-            fs={"readTextFile": True, "writeTextFile": True}, terminal=True
+            fs={"readTextFile": read, "writeTextFile": write}, terminal=terminal
         )
     )
     return runtime
 
 
-def _context(tmp_path: Path, session_id: str = "session-1") -> ToolContext:
-    return ToolContext(
-        tape=cast(Any, object()),
-        state={
-            "session_id": f"acp-server:{session_id}",
-            "_runtime_workspace": str(tmp_path),
-        },
-    )
+def _context(
+    tmp_path: Path,
+    *,
+    runtime: ACPClientToolRuntime | None = None,
+    session_id: str = "session-1",
+) -> ToolContext:
+    state: dict[str, Any] = {
+        "session_id": f"acp-server:{session_id}",
+        "_runtime_workspace": str(tmp_path),
+    }
+    if runtime is not None and runtime.has_full_fs_capabilities():
+        state[ENVIRONMENT_STATE_KEY] = runtime.wrap_environment(
+            None, tmp_path, session_id
+        )
+    return ToolContext(tape=cast(Any, object()), state=state)
 
 
 class FakeTape:
@@ -107,33 +126,26 @@ class FakeTape:
 
 
 @pytest.mark.asyncio
-async def test_replaces_file_tools_with_acp_client_calls(tmp_path: Path) -> None:
+async def test_acp_environment_routes_builtin_fs_tools_through_client(
+    tmp_path: Path,
+) -> None:
     client = FakeClient()
-    context = _context(tmp_path)
-    originals = {name: BUILTIN_TOOLS[name] for name in ("fs.read", "fs.write")}
+    runtime = _runtime(client)
+    context = _context(tmp_path, runtime=runtime)
 
-    client_tools = BUILTIN_TOOLS | build_client_tools(_runtime(client))
-    assert client_tools["fs.read"] is not originals["fs.read"]
-    assert client_tools["fs.write"] is not originals["fs.write"]
-    assert client_tools["fs.read"].parameters == originals["fs.read"].parameters
-    assert client_tools["fs.write"].parameters == originals["fs.write"].parameters
-    read_result = await client_tools["fs.read"].run(
-        path="notes.txt", offset=1, limit=3, context=context
+    read_result = await BUILTIN_TOOLS["fs.read"].run(
+        path="notes.txt", offset=1, limit=1, context=context
     )
-    write_result = await client_tools["fs.write"].run(
+    write_result = await BUILTIN_TOOLS["fs.write"].run(
         path="result.txt", content="done", context=context
     )
 
-    assert BUILTIN_TOOLS["fs.read"] is originals["fs.read"]
-    assert BUILTIN_TOOLS["fs.write"] is originals["fs.write"]
-    assert read_result == "line two"
-    assert write_result == f"wrote: {tmp_path / 'result.txt'}"
+    assert "line two" in read_result
+    assert str(tmp_path / "result.txt") in write_result
     assert client.read_requests == [
         {
             "path": str(tmp_path / "notes.txt"),
             "session_id": "session-1",
-            "line": 2,
-            "limit": 3,
         }
     ]
     assert client.write_requests == [
@@ -146,180 +158,192 @@ async def test_replaces_file_tools_with_acp_client_calls(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_fs_read_returns_images_as_content(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_acp_environment_keeps_builtin_image_reads_working(
+    tmp_path: Path,
 ) -> None:
     client = FakeClient()
-    context = _context(tmp_path)
+    context = _context(tmp_path, runtime=_runtime(client))
     png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
     (tmp_path / "shot.PNG").write_bytes(png)
-    fs_read = build_client_tools(_runtime(client))["fs.read"]
 
-    image_result = await fs_read.run(path="shot.PNG", context=context)
-    text_result = await fs_read.run(path="notes.txt", context=context)
+    image_result = await BUILTIN_TOOLS["fs.read"].run(path="shot.PNG", context=context)
 
     assert is_content_result(image_result)
     assert result_content(image_result) == [
         f"Image shot.PNG (image/png, {len(png)} bytes):",
         republic.image(png, media_type="image/png"),
     ]
-    assert text_result == "line two"
-    assert [request["path"] for request in client.read_requests] == [
-        str(tmp_path / "notes.txt")
-    ]
-
-    monkeypatch.setattr(client_tools_module, "MAX_IMAGE_BYTES", len(png) - 1)
-    with pytest.raises(RuntimeError, match="image is too large to show"):
-        await fs_read.run(path="shot.PNG", context=context)
+    assert client.read_requests == []
 
 
 @pytest.mark.asyncio
-async def test_replaces_file_edit_with_acp_read_and_write_calls(
+async def test_acp_environment_serializes_concurrent_fs_edits_and_preserves_crlf(
     tmp_path: Path,
 ) -> None:
     client = FakeClient()
-    client.read_content = "before\nold value\nafter\n"
-    context = _context(tmp_path)
-    original = BUILTIN_TOOLS["fs.edit"]
+    client.read_content = "one two three\r\n"
+    runtime = _runtime(client)
 
-    client_tools = BUILTIN_TOOLS | build_client_tools(_runtime(client))
-    assert client_tools["fs.edit"] is not original
-    assert client_tools["fs.edit"].parameters == original.parameters
-    result = await client_tools["fs.edit"].run(
-        path="notes.txt",
-        old="old",
-        new="new",
-        start=1,
-        context=context,
+    await asyncio.gather(
+        BUILTIN_TOOLS["fs.edit"].run(
+            path="notes.txt",
+            old="one",
+            new="ONE",
+            context=_context(tmp_path, runtime=runtime, session_id="a"),
+        ),
+        BUILTIN_TOOLS["fs.edit"].run(
+            path="sub/../notes.txt",
+            old="two",
+            new="TWO",
+            context=_context(tmp_path, runtime=runtime, session_id="b"),
+        ),
+        BUILTIN_TOOLS["fs.edit"].run(
+            path=str(tmp_path / "notes.txt"),
+            old="three",
+            new="THREE",
+            context=_context(tmp_path, runtime=runtime, session_id="c"),
+        ),
     )
 
-    assert BUILTIN_TOOLS["fs.edit"] is original
-    assert result == f"edited: {tmp_path / 'notes.txt'}"
+    assert client.read_content == "ONE TWO THREE\r\n"
+
+
+@pytest.mark.asyncio
+async def test_partial_fs_capabilities_never_mix_backends_during_fs_edit(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "divergent.txt"
+
+    # Read-only ACP client: editor holds unsaved buffer, disk holds different text.
+    client = FakeClient()
+    client.read_content = "editor unsaved\n"
+    target.write_text("disk old\n", encoding="utf-8")
+    read_only = _runtime(client, read=True, write=False)
+    tools = BUILTIN_TOOLS | build_client_tools(read_only)
+    ctx = _context(tmp_path, runtime=read_only)
+    assert ENVIRONMENT_STATE_KEY not in ctx.state
+
+    assert "editor unsaved" in await tools["fs.read"].run(
+        path=target.name, context=ctx
+    )
+    await tools["fs.edit"].run(
+        path=target.name, old="disk old", new="disk edited", context=ctx
+    )
+    assert target.read_text(encoding="utf-8") == "disk edited\n"
+    assert client.write_requests == []
+    await tools["fs.write"].run(path=target.name, content="disk write\n", context=ctx)
+    assert target.read_text(encoding="utf-8") == "disk write\n"
+
+    # Write-only ACP client: fs.edit stays on disk and never overwrites editor buffer.
+    client2 = FakeClient()
+    client2.read_content = "editor unsaved\n"
+    target.write_text("disk old\n", encoding="utf-8")
+    write_only = _runtime(client2, read=False, write=True)
+    tools2 = BUILTIN_TOOLS | build_client_tools(write_only)
+    ctx2 = _context(tmp_path, runtime=write_only)
+    assert ENVIRONMENT_STATE_KEY not in ctx2.state
+
+    assert "disk old" in await tools2["fs.read"].run(path=target.name, context=ctx2)
+    assert client2.read_requests == []
+    await tools2["fs.edit"].run(
+        path=target.name, old="disk old", new="disk edited", context=ctx2
+    )
+    assert target.read_text(encoding="utf-8") == "disk edited\n"
+    assert client2.write_requests == []
+    assert client2.read_content == "editor unsaved\n"
+    await tools2["fs.write"].run(
+        path=target.name, content="remote write\n", context=ctx2
+    )
+    assert len(client2.write_requests) == 1
+    assert client2.read_content == "remote write\n"
+
+
+@pytest.mark.asyncio
+async def test_acp_environment_preserves_custom_sandbox_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp.schema import TextContentBlock
+    from bub import hookimpl
+    from bub.framework import BubFramework
+    from bub_acp_server.agent import BubACPAgent
+    from bub_acp_server.plugin import ACPServerPlugin
+
+    class FakeSandboxEnvironment(Environment):
+        def __init__(self, workspace: Path) -> None:
+            self.workspace = str(workspace)
+            self.spawned: list[object] = []
+            self.read_bytes_paths: list[str] = []
+            self.run_code_calls: list[str] = []
+
+        async def spawn(self, command, *, cwd=None, env=None):
+            self.spawned.append((command, cwd, env))
+            return cast(Any, object())
+
+        async def read_bytes(self, path: str) -> bytes:
+            self.read_bytes_paths.append(path)
+            return b"\x89PNG\r\n\x1a\n"
+
+        async def read_text(self, path: str) -> str:
+            return f"sandbox:{path}"
+
+        async def write_text(self, path: str, content: str) -> None:
+            del path, content
+
+        async def run_code(self, code, *, tools, call_tool, write):
+            del tools, call_tool, write
+            self.run_code_calls.append(code)
+            return "sandbox-code"
+
+    sandbox = FakeSandboxEnvironment(tmp_path / "sandbox")
+
+    class SandboxPlugin:
+        @hookimpl(tryfirst=True)
+        def provide_environment(self, session_id: str, workspace: Path) -> Environment:
+            del session_id, workspace
+            return sandbox
+
+    monkeypatch.setenv("BUB_HOME", str(tmp_path / "home"))
+    framework = BubFramework(config_file=tmp_path / "config.yml")
+    framework.load_builtin_hooks()
+    framework.plugin_manager.register(SandboxPlugin(), name="sandbox")
+    framework.plugin_manager.register(ACPServerPlugin(framework), name="acp-server")
+
+    client = FakeClient()
+    server = BubACPAgent(framework, client_tools=_runtime(client))
+    server.on_connect(cast(Any, client))
+    session = await server.new_session(cwd=str(tmp_path))
+    env = await server._environment_for(
+        server._sessions[session.session_id], f"acp-server:{session.session_id}"
+    )
+
+    assert isinstance(env, ACPEnvironment)
+    assert not isinstance(env, LocalEnvironment)
+    assert env.workspace == sandbox.workspace
+    await env.spawn("echo hi")
+    assert await env.read_bytes("img.png") == b"\x89PNG\r\n\x1a\n"
+    assert (
+        await env.run_code("1+1", tools=(), call_tool=cast(Any, None), write=lambda _: None)
+        == "sandbox-code"
+    )
+    assert sandbox.spawned == [("echo hi", None, None)]
+    assert sandbox.read_bytes_paths == ["img.png"]
+    assert sandbox.run_code_calls == ["1+1"]
+
+    response = await server.prompt(
+        session_id=session.session_id,
+        prompt=[TextContentBlock(text=',fs.read path="notes.txt"')],
+    )
+    assert response.stop_reason == "end_turn"
     assert client.read_requests == [
         {
-            "path": str(tmp_path / "notes.txt"),
-            "session_id": "session-1",
-            "line": 1,
-            "limit": None,
-        }
-    ]
-    assert client.write_requests == [
-        {
-            "content": "before\nnew value\nafter\n",
-            "path": str(tmp_path / "notes.txt"),
-            "session_id": "session-1",
+            "path": str(tmp_path / "sandbox" / "notes.txt"),
+            "session_id": session.session_id,
         }
     ]
 
 
 @pytest.mark.asyncio
-async def test_edit_preserves_missing_trailing_newline(tmp_path: Path) -> None:
-    client = FakeClient()
-    client.read_content = "before\nold value\nafter"
-    context = _context(tmp_path)
-
-    client_tools = BUILTIN_TOOLS | build_client_tools(_runtime(client))
-    await client_tools["fs.edit"].run(
-        path="notes.txt",
-        old="old",
-        new="new",
-        start=1,
-        context=context,
-    )
-
-    assert client.write_requests == [
-        {
-            "content": "before\nnew value\nafter",
-            "path": str(tmp_path / "notes.txt"),
-            "session_id": "session-1",
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_concurrent_edits_across_sessions(tmp_path: Path) -> None:
-    client = FakeClient()
-    client.read_content = "one two"
-    await asyncio.gather(
-        _runtime(client).edit_file(
-            "notes.txt", "one", "ONE", 0, _context(tmp_path, "a")
-        ),
-        _runtime(client).edit_file(
-            "notes.txt", "two", "TWO", 0, _context(tmp_path, "b")
-        ),
-    )
-    assert client.read_content == "ONE TWO"
-
-
-@pytest.mark.asyncio
-async def test_concurrent_edits_through_path_aliases(tmp_path: Path) -> None:
-    client = FakeClient()
-    client.read_content = "one two three"
-    runtime = _runtime(client)
-    context = _context(tmp_path)
-    await asyncio.gather(
-        runtime.edit_file("notes.txt", "one", "ONE", 0, context),
-        runtime.edit_file("sub/../notes.txt", "two", "TWO", 0, context),
-        runtime.edit_file(str(tmp_path / "notes.txt"), "three", "THREE", 0, context),
-    )
-    assert client.read_content == "ONE TWO THREE"
-
-
-@pytest.mark.asyncio
-async def test_competing_edits_only_replace_once(tmp_path: Path) -> None:
-    client = FakeClient()
-    client.read_content = "old"
-    runtime = _runtime(client)
-    context = _context(tmp_path)
-    results = await asyncio.gather(
-        runtime.edit_file("notes.txt", "old", "one", 0, context),
-        runtime.edit_file("notes.txt", "old", "two", 0, context),
-        return_exceptions=True,
-    )
-    assert results.count(f"edited: {tmp_path / 'notes.txt'}") == 1
-    (error,) = [result for result in results if isinstance(result, ValueError)]
-    assert "not found" in str(error)
-    assert client.read_content in {"one", "two"}
-
-
-@pytest.mark.asyncio
-async def test_concurrent_write_is_not_overwritten_by_stale_edit(
-    tmp_path: Path,
-) -> None:
-    client = FakeClient()
-    client.read_content = "old"
-    context = _context(tmp_path)
-    await asyncio.gather(
-        _runtime(client).edit_file("notes.txt", "old", "edited", 0, context),
-        _runtime(client).write_file("notes.txt", "overwritten", context),
-    )
-    assert client.read_content == "overwritten"
-
-
-@pytest.mark.asyncio
-async def test_edit_preserves_crlf(tmp_path: Path) -> None:
-    client = FakeClient()
-    client.read_content = "old\r\nold\r\n"
-    await _runtime(client).edit_file("notes.txt", "old", "new", 1, _context(tmp_path))
-    assert client.read_content == "old\r\nnew\r\n"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("old", "start"), [("", 0), ("old", -1)])
-async def test_edit_rejects_invalid_input(tmp_path: Path, old: str, start: int) -> None:
-    client = FakeClient()
-    client.read_content = "old"
-    with pytest.raises(ValueError):
-        await _runtime(client).edit_file(
-            "notes.txt", old, "new", start, _context(tmp_path)
-        )
-    assert not client.write_requests
-
-
-@pytest.mark.asyncio
-async def test_replaces_bash_with_acp_terminal_calls(
-    tmp_path: Path,
-) -> None:
+async def test_replaces_bash_with_acp_terminal_calls(tmp_path: Path) -> None:
     client = FakeClient()
     context = _context(tmp_path)
     observed_terminals: list[tuple[str, str, str]] = []
@@ -412,68 +436,93 @@ async def test_bash_completion_preserves_output_after_terminal_release(
     assert completed.title == "printf hello"
     assert completed.status == "completed"
     assert completed.raw_output == (output.strip() or "(no output)")
-    assert len(completed.content) == 1
-    assert completed.content[0].type == "content"
-    assert completed.content[0].content.text == (output.strip() or "(no output)")
 
 
 @pytest.mark.asyncio
-async def test_background_bash_uses_acp_output_and_kill(tmp_path: Path) -> None:
-    client = FakeClient()
-    context = _context(tmp_path)
-
-    client_tools = BUILTIN_TOOLS | build_client_tools(_runtime(client))
-    started = await client_tools["bash"].run(
-        command="sleep 10", background=True, context=context
-    )
-    output = await client_tools["bash.output"].run(
-        shell_id="terminal-1", context=context
-    )
-    killed = await client_tools["bash.kill"].run(shell_id="terminal-1", context=context)
-
-    terminal_request = {"session_id": "session-1", "terminal_id": "terminal-1"}
-    assert started == "started: terminal-1"
-    assert "output:\nhello" in output
-    assert killed == "id: terminal-1\nstatus: exited\nexit_code: 0"
-    assert client.output_requests == [terminal_request, terminal_request]
-    assert client.kill_requests == [terminal_request]
-    assert client.release_requests == [terminal_request]
-
-
-@pytest.mark.asyncio
-async def test_keeps_builtin_tape_handoff_and_its_tape_semantics(
-    tmp_path: Path,
+async def test_acp_bash_timeout_config_tail_snapshot_and_output_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from bub.builtin.settings import AgentSettings
+
+    class SlowClient(FakeClient):
+        async def wait_for_terminal_exit(
+            self, **kwargs: Any
+        ) -> WaitForTerminalExitResponse:
+            raise TimeoutError
+
+        async def terminal_output(self, **kwargs: Any) -> TerminalOutputResponse:
+            self.output_requests.append(kwargs)
+            return TerminalOutputResponse(
+                output="old\n" * 10 + "new\n" * 20, truncated=False
+            )
+
+    monkeypatch.delenv("BUB_BASH_TIMEOUT_SECONDS", raising=False)
     client = FakeClient()
-    tape = FakeTape()
-    context = ToolContext(
-        tape=cast(Any, tape),
-        state={
-            "session_id": "acp-server:session-1",
-            "_runtime_workspace": str(tmp_path),
-        },
-    )
-    original = BUILTIN_TOOLS["tape.handoff"]
+    tools = build_client_tools(_runtime(client))
+    context = _context(tmp_path)
+    context.state["_runtime_agent"] = SimpleNamespace(settings=AgentSettings())
+    with patch("asyncio.timeout", wraps=asyncio.timeout) as timeout:
+        await tools["bash"].run(command="pwd", context=context)
+    timeout.assert_called_once_with(120)
 
-    client_tools = BUILTIN_TOOLS | build_client_tools(_runtime(client))
-    assert client_tools["tape.handoff"] is original
-    result = await client_tools["tape.handoff"].run(
-        name="phase-1",
-        summary="Implementation complete",
-        context=context,
+    monkeypatch.setenv("BUB_BASH_TIMEOUT_SECONDS", "45")
+    context.state["_runtime_agent"] = SimpleNamespace(settings=AgentSettings())
+    with patch("asyncio.timeout", wraps=asyncio.timeout) as timeout:
+        await tools["bash"].run(command="pwd", context=context)
+    timeout.assert_called_once_with(45)
+
+    # Also honors BUB_BASH_TIMEOUT_SECONDS when settings has no bash_timeout_seconds field.
+    context.state["_runtime_agent"] = SimpleNamespace(settings=SimpleNamespace())
+    with patch("asyncio.timeout", wraps=asyncio.timeout) as timeout:
+        await tools["bash"].run(command="pwd", context=context)
+    timeout.assert_called_once_with(45)
+
+    context.state["_runtime_agent"] = SimpleNamespace(
+        settings=SimpleNamespace(bash_timeout_seconds=75)
+    )
+    with patch("asyncio.timeout", wraps=asyncio.timeout) as timeout:
+        await tools["bash"].run(command="pwd", context=context)
+    timeout.assert_called_once_with(75)
+
+    monkeypatch.setenv("BUB_BASH_TIMEOUT_SECONDS", "bad")
+    context.state["_runtime_agent"] = SimpleNamespace(settings=SimpleNamespace())
+    with pytest.raises(ValueError, match="BUB_BASH_TIMEOUT_SECONDS"):
+        await tools["bash"].run(command="pwd", context=context)
+    monkeypatch.delenv("BUB_BASH_TIMEOUT_SECONDS", raising=False)
+
+    assert (
+        await tools["bash"].run(
+            command="pwd", background=True, timeout_seconds=0, context=context
+        )
+        == "started: terminal-1"
+    )
+    with pytest.raises(ValueError, match="timeout_seconds must be positive"):
+        await tools["bash"].run(command="pwd", timeout_seconds=0, context=context)
+
+    slow_tools = build_client_tools(_runtime(SlowClient()))
+    timed_out = await slow_tools["bash"].run(
+        command="build", timeout_seconds=5, context=context
+    )
+    assert timed_out == (
+        "command timed out after 5 seconds and was terminated\n"
+        "output_chars: 120\noutput_tail:\n" + "new\n" * 20
     )
 
-    assert BUILTIN_TOOLS["tape.handoff"] is original
-    assert result == {"anchor": "phase-1"}
-    assert client_tools["tape.handoff"].render(result) == "anchor added: phase-1"
-    assert tape.handoffs == [("phase-1", {"summary": "Implementation complete"})]
+    partial = await tools["bash.output"].run(
+        shell_id="terminal-1", limit=3, context=context
+    )
+    assert "range: 0-3/6\nnext_offset: 3\neof: false\noutput:\nhel" in partial
+    full = await tools["bash.output"].run(shell_id="terminal-1", context=context)
+    assert "range: 0-6/6\nnext_offset: 6\neof: true\noutput:\nhello" in full
+    killed = await tools["bash.kill"].run(shell_id="terminal-1", context=context)
+    assert killed == "id: terminal-1\nstatus: exited\nexit_code: 0"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("read", [False, True])
 @pytest.mark.parametrize("write", [False, True])
 @pytest.mark.parametrize("terminal", [False, True])
-async def test_initialize_selects_client_tools_by_capability(
+async def test_initialize_selects_acp_environment_and_terminal_tools_by_capability(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     read: bool,
@@ -499,18 +548,69 @@ async def test_initialize_selects_client_tools_by_capability(
     session = await server.new_session(cwd=str(tmp_path))
     inbound = server._build_inbound([], server._sessions[session.session_id])
     selected = inbound._runtime_agent.tools
-    for name, client_backed in {
-        "fs.read": read,
-        "fs.write": write,
-        "fs.edit": read and write,
-        "bash": terminal,
-        "bash.output": terminal,
-        "bash.kill": terminal,
-    }.items():
-        assert (selected[name] is not originals[name]) == client_backed, name
-        # Client-backed overrides stay model-facing in code mode like the builtins.
+    env = await server._environment_for(
+        server._sessions[session.session_id], inbound.session_id
+    )
+    full_fs = read and write
+    assert isinstance(env, ACPEnvironment) is full_fs
+    assert isinstance(env, LocalEnvironment)
+    assert env.workspace == str(tmp_path)
+    assert (selected["fs.read"] is not originals["fs.read"]) == (read and not write)
+    assert (selected["fs.write"] is not originals["fs.write"]) == (write and not read)
+    assert selected["fs.edit"] is originals["fs.edit"]
+    for name in ("bash", "bash.output", "bash.kill"):
+        assert (selected[name] is not originals[name]) == terminal, name
         assert selected[name].exposure == originals[name].exposure, name
     assert {tool.name: tool for tool in framework.get_tools()} == originals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read", "write"), [(True, False), (False, True), (False, False)]
+)
+async def test_non_full_fs_capabilities_target_session_cwd_not_framework_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: bool, write: bool
+) -> None:
+    from acp.schema import TextContentBlock
+    from bub.framework import BubFramework
+    from bub_acp_server.agent import BubACPAgent
+    from bub_acp_server.plugin import ACPServerPlugin
+
+    framework_ws = tmp_path / "framework-ws"
+    session_ws = tmp_path / "session-ws"
+    framework_ws.mkdir()
+    session_ws.mkdir()
+    (session_ws / "demo.txt").write_text("before\n", encoding="utf-8")
+
+    monkeypatch.setenv("BUB_HOME", str(tmp_path / "home"))
+    framework = BubFramework(config_file=tmp_path / "config.yml")
+    framework.workspace = framework_ws
+    framework.load_builtin_hooks()
+    framework.plugin_manager.register(ACPServerPlugin(framework), name="acp-server")
+
+    client = FakeClient()
+    server = BubACPAgent(
+        framework, client_tools=_runtime(client, read=read, write=write, terminal=False)
+    )
+    server.on_connect(cast(Any, client))
+    session = await server.new_session(cwd=str(session_ws))
+
+    response = await server.prompt(
+        session_id=session.session_id,
+        prompt=[TextContentBlock(text=',fs.edit path="demo.txt" old="before" new="after"')],
+    )
+    assert response.stop_reason == "end_turn"
+    assert (session_ws / "demo.txt").read_text(encoding="utf-8") == "after\n"
+    assert not (framework_ws / "demo.txt").exists()
+
+    if not write:
+        response = await server.prompt(
+            session_id=session.session_id,
+            prompt=[TextContentBlock(text=',fs.write path="created.txt" content="ok"')],
+        )
+        assert response.stop_reason == "end_turn"
+        assert (session_ws / "created.txt").read_text(encoding="utf-8") == "ok"
+        assert not (framework_ws / "created.txt").exists()
 
 
 @pytest.mark.parametrize(
@@ -520,35 +620,11 @@ def test_missing_capabilities_adds_no_client_tools(capabilities) -> None:
     runtime = ACPClientToolRuntime()
     runtime.set_capabilities(capabilities)
     assert build_client_tools(runtime) == {}
+    assert not runtime.has_full_fs_capabilities()
 
 
 @pytest.mark.asyncio
-async def test_missing_capabilities_keeps_local_filesystem_working(
-    tmp_path: Path,
-) -> None:
-    client = FakeClient()
-    runtime = ACPClientToolRuntime()
-    runtime.connect(cast(Any, client))
-    selected = BUILTIN_TOOLS | build_client_tools(runtime)
-    context = _context(tmp_path)
-    target = tmp_path / "notes.txt"
-    await selected["fs.write"].run(
-        path=str(target), content="old value", context=context
-    )
-    assert target.read_text() == "old value"
-    await selected["fs.edit"].run(
-        path=str(target), old="old", new="new", context=context
-    )
-    assert target.read_text() == "new value"
-    assert "new value" in await selected["fs.read"].run(
-        path=str(target), context=context
-    )
-    assert client.read_requests == []
-    assert client.write_requests == []
-
-
-@pytest.mark.asyncio
-async def test_real_agents_keep_acp_tools_connection_local(
+async def test_real_agents_keep_acp_environments_connection_local(
     tmp_path: Path, monkeypatch
 ) -> None:
     from acp.schema import TextContentBlock
@@ -561,7 +637,6 @@ async def test_real_agents_keep_acp_tools_connection_local(
     framework = BubFramework(config_file=tmp_path / "config.yml")
     framework.load_builtin_hooks()
     framework.plugin_manager.register(ACPServerPlugin(framework), name="acp-server")
-    # Force the default BubAgent to snapshot tools before either ACP connection exists.
     default = framework.plugin_manager.get_plugin("builtin")._get_agent()
     original_tools = default.tools.copy()
     framework_tools = {tool.name: tool for tool in framework.get_tools()}
@@ -582,15 +657,13 @@ async def test_real_agents_keep_acp_tools_connection_local(
         )
         assert response.stop_reason == "end_turn"
         inbound = server._build_inbound([], server._sessions[session_id])
-        state = await framework.build_state(inbound, inbound.session_id)
-        assert state["_runtime_agent"] is server._runtime_agents[session_id]
-        assert (
-            server._runtime_agents[session_id].tools["fs.read"]
-            is not framework_tools["fs.read"]
+        inbound._runtime_environment = await server._environment_for(
+            server._sessions[session_id], inbound.session_id
         )
+        state = await framework.build_state(inbound, inbound.session_id)
+        assert isinstance(state[ENVIRONMENT_STATE_KEY], ACPEnvironment)
         assert {tool.name: tool for tool in framework.get_tools()} == framework_tools
         assert default.tools == original_tools
-        # Even an BubAgent created during an ACP connection gets only default tools.
         assert BubAgent(framework).tools["fs.read"] is framework_tools["fs.read"]
 
     assert len(first_client.read_requests) == 2

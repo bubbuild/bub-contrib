@@ -14,6 +14,9 @@ DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_TIMEOUT_SECONDS = 30
 
 
+SearchProvider = Literal["ollama", "searxng", "jina", "deepseek", "parallel"]
+
+
 @bub.config(name="web-search")
 class WebSearchSettings(bub.Settings):
     model_config = SettingsConfigDict(
@@ -23,7 +26,7 @@ class WebSearchSettings(bub.Settings):
         extra="ignore",
     )
 
-    provider: Literal["ollama", "searxng", "jina", "deepseek"] | None = None
+    provider: SearchProvider | None = None
 
     ollama_api_key: str | None = None
     ollama_api_base: str = DEFAULT_OLLAMA_API_BASE
@@ -46,9 +49,7 @@ class WebSearchSettings(bub.Settings):
     searxng_auth_value: str | None = None
 
     @property
-    def resolved_provider(
-        self,
-    ) -> Literal["ollama", "searxng", "jina", "deepseek"] | None:
+    def resolved_provider(self) -> SearchProvider | None:
         if self.provider is not None:
             return self.provider
         if self.ollama_api_key:

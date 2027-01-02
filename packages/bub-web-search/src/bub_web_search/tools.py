@@ -7,7 +7,7 @@ import bub
 from bub import hookimpl, tool
 from bub import inquirer as bub_inquirer
 
-from bub_web_search import deepseek, jina, ollama, searxng
+from bub_web_search import deepseek, jina, ollama, parallel, searxng
 from bub_web_search.config import (
     DEFAULT_DEEPSEEK_API_BASE,
     DEFAULT_JINA_READER_BASE,
@@ -49,6 +49,8 @@ def onboard_config(current_config: dict[str, Any]) -> dict[str, Any] | None:
         provider_config = _onboard_jina(current)
     elif provider == "deepseek":
         provider_config = _onboard_deepseek(current)
+    elif provider == "parallel":
+        provider_config = {}
     else:
         provider_config = _onboard_searxng(current)
     # DeepSeek Fetch already backs web.read, so no extra reader is needed.
@@ -224,6 +226,17 @@ def _build_ollama_tool(settings: WebSearchSettings) -> Tool | None:
     return web_search_ollama
 
 
+def _build_parallel_search_tool(_settings: WebSearchSettings) -> Tool:
+    @tool(name=SEARCH_TOOL_NAME, renderer=parallel.render_search_result)
+    async def web_search_parallel(
+        query: str, max_results: int = 10
+    ) -> parallel.ParallelSearchResult:
+        """Send a query to Parallel's public search service and return cited results."""
+        return await parallel.search(query=query, max_results=max_results)
+
+    return web_search_parallel
+
+
 def _build_jina_search_tool(settings: WebSearchSettings) -> Tool | None:
     if not settings.jina_api_key:
         return None
@@ -306,6 +319,7 @@ SEARCH_BUILDERS: dict[str | None, Callable[[WebSearchSettings], Tool | None]] = 
     "searxng": _build_searxng_tool,
     "jina": _build_jina_search_tool,
     "deepseek": _build_deepseek_search_tool,
+    "parallel": _build_parallel_search_tool,
 }
 READER_BUILDERS: dict[str | None, Callable[[WebSearchSettings], Tool | None]] = {
     "jina": _build_jina_read_tool,

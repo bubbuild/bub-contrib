@@ -17,6 +17,7 @@ to enable exactly one search provider:
 - `searxng`
 - `jina`
 - `deepseek`
+- `parallel` (explicit selection only)
 
 If the provider is unset it is inferred from which provider-specific
 configuration is present. If nothing resolves, `web.search` is not registered.
@@ -36,6 +37,22 @@ bub install bub-web-search
 
 Run `bub onboard` to select a provider and write its configuration
 interactively.
+
+## Parallel
+
+Choose `parallel` in `bub onboard` or set `BUB_SEARCH_PROVIDER=parallel`.
+No API key or server setup is needed. Bub never infers this provider.
+The optional Jina Reader prompt is independent of search.
+
+Each `web.search` call sends the query to
+`https://mcp.parallel.ai/mcp?tools=web_search` using MCP over HTTPS.
+Parallel sees your query and connection IP address. Keep private information
+out of queries. The search client sends no provider keys or cookies.
+Anonymous requests are rate limited. On HTTP 429, wait before trying again.
+Bub does not retry or switch providers.
+
+`max_results` limits the sources displayed locally (default 10, range 1–10).
+Selecting Parallel leaves `web.read` with its separately configured provider.
 
 ## Ollama
 

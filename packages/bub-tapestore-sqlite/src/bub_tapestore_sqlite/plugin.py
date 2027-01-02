@@ -87,6 +87,13 @@ async def provide_tape_store() -> AsyncIterator[SQLiteTapeStore]:
 
 
 @hookimpl
+def register_cli_commands(app: Any) -> None:
+    from bub_tapestore_sqlite.cli import register_sqlite_cli
+
+    register_sqlite_cli(app)
+
+
+@hookimpl
 def onboard_config(current_config: dict[str, Any]) -> dict[str, Any] | None:
     existing = current_config.get(CONFIG_NAME)
     configure = bub_inquirer.ask_confirm(

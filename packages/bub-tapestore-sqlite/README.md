@@ -59,5 +59,18 @@ The plugin reads environment variables with prefix `BUB_SQLITE_`:
 - Uses `PRAGMA journal_mode = WAL` by default
 - Uses `PRAGMA synchronous = NORMAL` by default
 - Applies `PRAGMA busy_timeout` for concurrent readers/writers in one process
-- Tracks schema migrations via `PRAGMA user_version` (existing unversioned databases are upgraded in place; to reclaim disk space from legacy databases offline, run `ALTER TABLE tape_entries DROP COLUMN text` followed by `VACUUM`)
+- Tracks schema migrations via `PRAGMA user_version` (existing unversioned databases are upgraded in place)
 - Loads the bundled `sqlite-vec` extension when vector search is enabled
+
+## Maintenance CLI
+
+```bash
+# Inspect size, schema version, and legacy storage status (read-only)
+bub tapestore sqlite info
+
+# Export a compacted copy via SQLite VACUUM INTO (online-safe)
+bub tapestore sqlite compact --output /path/to/tapes-compact.sqlite3
+
+# Drop legacy text storage and compact in place via SQLite VACUUM
+bub tapestore sqlite compact
+```

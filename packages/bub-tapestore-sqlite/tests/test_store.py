@@ -110,38 +110,6 @@ def test_assigns_global_autoincrement_ids(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_persists_text_lookup_field(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        store = await _store(tmp_path)
-        await store.append(
-            "room__text",
-            TapeEntry.message({"content": "from content"}),
-        )
-        await store.append(
-            "room__text",
-            TapeEntry.tool_result(["first line", {"nested": "second line"}]),
-        )
-        await store.append(
-            "room__text",
-            TapeEntry.event("handoff", {"state": {"owner": "human"}}),
-        )
-        await store.close()
-
-    asyncio.run(scenario())
-
-    database = sqlite3.connect(tmp_path / "tapes.sqlite3")
-    try:
-        rows = database.execute("SELECT text FROM tape_entries ORDER BY id").fetchall()
-    finally:
-        database.close()
-
-    assert rows == [
-        ("from content",),
-        ("first line\nsecond line",),
-        ("handoff\nhuman",),
-    ]
-
-
 def test_query_after_anchor_and_last_anchor(tmp_path: Path) -> None:
     async def scenario() -> None:
         store = await _store(tmp_path)
@@ -308,6 +276,98 @@ def test_query_falls_back_to_ilike_without_embedding_model(tmp_path: Path) -> No
         await store.close()
 
     asyncio.run(scenario())
+
+
+def test_query_matches_payload_values_only(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        store = await _store(tmp_path)
+        tape = "session__values"
+        await store.append(tape, TapeEntry.message({"content": "status"}))
+        await store.append(tape, TapeEntry.message({"content": "1000Xdone"}))
+        await store.append(tape, TapeEntry.message({"content": "100%_done"}))
+        await store.append(tape, TapeEntry.message({"content": 'say "status"'}))
+        await store.append(tape, TapeEntry.message({"content": "actual content"}))
+
+        assert [
+            e.payload["content"]
+            for e in await TapeQuery(tape, store).query("100%_done").all()
+        ] == ["100%_done"]
+        assert [
+            e.payload["content"]
+            for e in await TapeQuery(tape, store).query('"status"').limit(1).all()
+        ] == ['say "status"']
+        assert [
+            e.payload["content"]
+            for e in await TapeQuery(tape, store).query("content").limit(1).all()
+        ] == ["actual content"]
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_upgrade_reads_legacy_v1_db_and_rejects_future_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = tmp_path / "tapes.sqlite3"
+    legacy = sqlite3.connect(db_path)
+    try:
+        legacy.executescript(
+            """
+            CREATE TABLE tapes (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE tape_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tape_id INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL, text TEXT, anchor_name TEXT,
+                payload_json TEXT NOT NULL, meta_json TEXT NOT NULL,
+                entry_date TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX idx_tape_entries_text ON tape_entries (tape_id, text, id) WHERE text IS NOT NULL;
+            INSERT INTO tapes (id, name) VALUES (1, 'session__legacy');
+            INSERT INTO tape_entries (tape_id, kind, text, payload_json, meta_json, entry_date)
+            VALUES (1, 'message', 'old row', '{"content": "old row"}', '{}', '2026-01-01T00:00:00+00:00');
+            """
+        )
+        legacy.commit()
+    finally:
+        legacy.close()
+
+    async def scenario() -> None:
+        async def fake_aembedding(model: str, inputs, **kwargs) -> SimpleNamespace:
+            return _embedding_response([[1.0, 0.0] for _ in inputs])
+
+        _mock_embedding_client(monkeypatch, fake_aembedding)
+
+        upgraded = await _semantic_store(tmp_path)
+        await upgraded.append(
+            "session__legacy", TapeEntry.message({"content": "new row"})
+        )
+        semantic_hits = list(
+            await TapeQuery("session__legacy", upgraded).query("row").all()
+        )
+        await upgraded.close()
+
+        plain = await _store(tmp_path)
+        text_hits = list(await TapeQuery("session__legacy", plain).query("row").all())
+        await plain.close()
+
+        assert [e.payload["content"] for e in semantic_hits] == ["old row", "new row"]
+        assert [e.payload["content"] for e in text_hits] == ["old row", "new row"]
+
+    asyncio.run(scenario())
+
+    future = sqlite3.connect(db_path)
+    try:
+        future.execute("PRAGMA user_version = 99")
+        future.commit()
+    finally:
+        future.close()
+
+    async def reject_future() -> None:
+        store = await _store(tmp_path)
+        with pytest.raises(RuntimeError, match="schema version 99"):
+            await store.list_tapes()
+
+    asyncio.run(reject_future())
 
 
 def test_semantic_query_rejects_dimension_mismatch(tmp_path: Path, monkeypatch) -> None:

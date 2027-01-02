@@ -14,6 +14,52 @@ from bub.core.tape import TapeEntry, TapeQuery
 
 ALLOWED_JOURNAL_MODES = {"DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF"}
 ALLOWED_SYNCHRONOUS_MODES = {"OFF", "NORMAL", "FULL", "EXTRA"}
+SCHEMA_VERSION = 2
+_SCHEMA_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS tapes (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tape_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tape_id INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        anchor_name TEXT,
+        payload_json TEXT NOT NULL,
+        meta_json TEXT NOT NULL,
+        entry_date TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tape_store_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tape_entry_vector_index (
+        id INTEGER PRIMARY KEY,
+        tape_id INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
+        entry_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(tape_id, entry_id)
+    )
+    """,
+)
+_SCHEMA_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_tape_entries_tape_id ON tape_entries (tape_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_tape_entries_kind ON tape_entries (tape_id, kind, id)",
+    "CREATE INDEX IF NOT EXISTS idx_tape_entries_anchor_name "
+    "ON tape_entries (tape_id, anchor_name, id) WHERE kind = 'anchor'",
+    "CREATE INDEX IF NOT EXISTS idx_tape_entry_vector_index_lookup "
+    "ON tape_entry_vector_index (tape_id, kind, entry_id)",
+)
 
 
 def _build_embedding_client(model: str) -> tuple[str, AnyLLM]:
@@ -93,7 +139,6 @@ class SQLiteTapeStore:
         payload_json = json.dumps(dict(entry.payload), ensure_ascii=False)
         meta_json = json.dumps(dict(entry.meta), ensure_ascii=False)
         anchor_name = self._anchor_name_of(entry)
-        text_value = self._text_of(entry)
 
         async with self._lock():
             connection = await self._ensure_connection()
@@ -109,17 +154,15 @@ class SQLiteTapeStore:
                     INSERT INTO tape_entries (
                         tape_id,
                         kind,
-                        text,
                         anchor_name,
                         payload_json,
                         meta_json,
                         entry_date
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tape_id,
                         entry.kind,
-                        text_value,
                         anchor_name,
                         payload_json,
                         meta_json,
@@ -168,9 +211,16 @@ class SQLiteTapeStore:
             params: list[Any] = [tape_id]
 
             if query._query:
-                sql.append("AND text IS NOT NULL")
-                sql.append("AND LOWER(text) LIKE LOWER(?)")
-                params.append(f"%{query._query}%")
+                escaped = self._like_pattern(query._query)
+                json_escaped = self._like_pattern(
+                    json.dumps(query._query, ensure_ascii=False)[1:-1]
+                )
+                sql.append("AND LOWER(payload_json) LIKE LOWER(?) ESCAPE '\\'")
+                sql.append(
+                    "AND EXISTS (SELECT 1 FROM json_tree(payload_json) "
+                    "WHERE type = 'text' AND LOWER(value) LIKE LOWER(?) ESCAPE '\\')"
+                )
+                params.extend([json_escaped, escaped])
             if lower_bound is not None:
                 sql.append("AND id > ?")
                 params.append(lower_bound)
@@ -282,7 +332,7 @@ class SQLiteTapeStore:
         rows = await self._fetchall(
             connection,
             """
-            SELECT te.id, te.kind, te.text, te.payload_json
+            SELECT te.id, te.kind, te.payload_json
             FROM tape_entries AS te
             LEFT JOIN tape_entry_vector_index AS tvi
               ON tvi.tape_id = te.tape_id
@@ -297,16 +347,24 @@ class SQLiteTapeStore:
         if not rows:
             return 0
 
-        embeddings = await self._compute_embedding([row["text"] for row in rows])
+        embeddable = [
+            (row, text)
+            for row in rows
+            if (text := self._text_from_row(row)) is not None
+        ]
+        if not embeddable:
+            return 0
 
-        if len(embeddings) != len(rows):
+        embeddings = await self._compute_embedding([text for _, text in embeddable])
+
+        if len(embeddings) != len(embeddable):
             raise RuntimeError("Embedding response count did not match requested rows.")
 
         await self._begin_immediate(connection)
         indexed_count = 0
         try:
             await self._ensure_vector_table(connection, len(embeddings[0]))
-            for row, embedding in zip(rows, embeddings, strict=True):
+            for (row, _), embedding in zip(embeddable, embeddings, strict=True):
                 await self._index_entry_vector(
                     connection,
                     tape_id=tape_id,
@@ -339,9 +397,13 @@ class SQLiteTapeStore:
 
         connection = await aiosqlite.connect(self._path, isolation_level=None)
         connection.row_factory = aiosqlite.Row
-        await self._configure(connection)
-        await self._initialize_schema(connection)
-        await self._initialize_vector_search(connection)
+        try:
+            await self._configure(connection)
+            await self._initialize_schema(connection)
+            await self._initialize_vector_search(connection)
+        except Exception:
+            await connection.close()
+            raise
         self._connection = connection
         return connection
 
@@ -351,44 +413,47 @@ class SQLiteTapeStore:
         await connection.execute(f"PRAGMA synchronous = {self._synchronous}")
         await connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
 
+    async def _schema_version(self, connection: aiosqlite.Connection) -> int:
+        row = await self._fetchone(connection, "PRAGMA user_version")
+        version = int(row[0]) if row is not None else 0
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"SQLite tape store schema version {version} is newer than "
+                f"supported version {SCHEMA_VERSION}."
+            )
+        return version
+
     async def _initialize_schema(self, connection: aiosqlite.Connection) -> None:
-        await connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS tapes (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
+        if await self._schema_version(connection) == SCHEMA_VERSION:
+            return
 
-            CREATE TABLE IF NOT EXISTS tape_entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tape_id INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL,
-                text TEXT,
-                anchor_name TEXT,
-                payload_json TEXT NOT NULL,
-                meta_json TEXT NOT NULL,
-                entry_date TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
+        await self._begin_immediate(connection)
+        try:
+            version = await self._schema_version(connection)
+            if version == SCHEMA_VERSION:
+                await connection.commit()
+                return
 
-            CREATE TABLE IF NOT EXISTS tape_store_metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
+            if version == 0:
+                existing = await self._fetchone(
+                    connection,
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tape_entries'",
+                )
+                for stmt in _SCHEMA_TABLES:
+                    await connection.execute(stmt)
+                version = 1 if existing is not None else SCHEMA_VERSION
 
-            CREATE TABLE IF NOT EXISTS tape_entry_vector_index (
-                id INTEGER PRIMARY KEY,
-                tape_id INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
-                entry_id INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(tape_id, entry_id)
-            );
-            """
-        )
-        await self._ensure_tape_entry_indexes(connection)
-        await self._ensure_vector_indexes(connection)
+            if version < 2:
+                await connection.execute("DROP INDEX IF EXISTS idx_tape_entries_text")
+                version = 2
+
+            for stmt in _SCHEMA_INDEXES:
+                await connection.execute(stmt)
+            await connection.execute(f"PRAGMA user_version = {version}")
+        except Exception:
+            await connection.rollback()
+            raise
+        await connection.commit()
 
     async def _initialize_vector_search(self, connection: aiosqlite.Connection) -> None:
         self._vector_dimensions = await self._load_vector_dimensions(connection)
@@ -403,38 +468,6 @@ class SQLiteTapeStore:
 
         if self._vector_dimensions is not None:
             await self._ensure_vector_table(connection, self._vector_dimensions)
-
-    async def _ensure_tape_entry_indexes(
-        self, connection: aiosqlite.Connection
-    ) -> None:
-        await connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tape_entries_kind
-                ON tape_entries (tape_id, kind, id)
-            """
-        )
-        await connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tape_entries_anchor_name
-                ON tape_entries (tape_id, anchor_name, id)
-                WHERE kind = 'anchor'
-            """
-        )
-        await connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tape_entries_text
-                ON tape_entries (tape_id, text, id)
-                WHERE text IS NOT NULL
-            """
-        )
-
-    async def _ensure_vector_indexes(self, connection: aiosqlite.Connection) -> None:
-        await connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tape_entry_vector_index_lookup
-                ON tape_entry_vector_index (tape_id, kind, entry_id)
-            """
-        )
 
     async def _load_vector_dimensions(
         self, connection: aiosqlite.Connection
@@ -765,11 +798,17 @@ class SQLiteTapeStore:
         return None
 
     @staticmethod
-    def _text_of(entry: TapeEntry) -> str | None:
-        parts = list(SQLiteTapeStore._iter_text_fragments(entry.payload))
-        if not parts:
+    def _like_pattern(value: str) -> str:
+        escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
+    @classmethod
+    def _text_from_row(cls, row: aiosqlite.Row) -> str | None:
+        payload = json.loads(str(row["payload_json"]))
+        if not isinstance(payload, dict):
             return None
-        return "\n".join(parts)
+        parts = list(cls._iter_text_fragments(payload))
+        return "\n".join(parts) if parts else None
 
     @staticmethod
     def _iter_text_fragments(value: object) -> Iterable[str]:

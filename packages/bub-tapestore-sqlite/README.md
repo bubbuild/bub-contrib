@@ -59,4 +59,5 @@ The plugin reads environment variables with prefix `BUB_SQLITE_`:
 - Uses `PRAGMA journal_mode = WAL` by default
 - Uses `PRAGMA synchronous = NORMAL` by default
 - Applies `PRAGMA busy_timeout` for concurrent readers/writers in one process
+- Tracks schema migrations via `PRAGMA user_version` (existing unversioned databases are upgraded in place; to reclaim disk space from legacy databases offline, run `ALTER TABLE tape_entries DROP COLUMN text` followed by `VACUUM`)
 - Loads the bundled `sqlite-vec` extension when vector search is enabled
